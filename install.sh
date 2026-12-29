@@ -91,7 +91,7 @@ Options:
                        --offset/--gpu*-offset and --no-apply. Boot units stay
                        disabled unless --persist is also given.
   --soak-seconds S     (with --calibrate) final soak duration S seconds
-  --max-offset N       (with --calibrate) maximum offset to try (default 300;
+  --max-offset N       (with --calibrate) maximum offset to try (default 250;
                        bee-undervolt calibrate also supports up to 500)
   --gpu0-dump FILE     generate GPU0 payload from your own full vBIOS dump
   --gpu1-dump FILE     generate GPU1 payload from your own full vBIOS dump

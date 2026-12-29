@@ -70,7 +70,7 @@ MODEL_POWER_CAP_W = {"V100": 200, "V100S": 250}
 MODEL_SM_CLOCK_LOCK = {"V100": "1380,1380", "V100S": "auto"}
 HBM_NOTE = "HBM memory clocks are never changed by UnderVolta."
 CALIBRATE_DEFAULT_START = 100
-CALIBRATE_DEFAULT_MAX = 300
+CALIBRATE_DEFAULT_MAX = 250
 CALIBRATE_DEFAULT_STEP = 50
 CALIBRATE_DEFAULT_BACKOFF = 50
 CALIBRATE_DEFAULT_PROBE_SECONDS = 15.0
@@ -1714,7 +1714,7 @@ def cmd_calibrate(args):
                     pass
         if cap_i is None:
             cap_i = 250.0 if gm == "V100S" else power_cap
-        power_limit[gi] = float(cap_i) * 0.97
+        power_limit[gi] = float(cap_i) * 1.05  # safety ceiling: stop only if card exceeds 105% of its cap (guard enforces the cap itself)
     log_lines = []
     log_path = Path("/var/log/bee-undervolt-calibrate-%s.log"
                     % datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S"))

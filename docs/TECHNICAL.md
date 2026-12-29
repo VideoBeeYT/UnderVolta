@@ -138,14 +138,14 @@ After editing, every additive checksum of every PCI/NPDS image must be repaired 
 - **Smart calibration:** `install.sh --calibrate [--soak-seconds S]
   [--max-offset N] [--persist]` or `bee-undervolt calibrate [--soak-seconds S]
   [--max-offset N] [--dry-run]` searches per GPU from the uniform +100 floor.
-  Defaults: start +100, step +50, max offset 300 (allowed up to hard max 500,
+  Defaults: start +100, step +50, max offset 250 (allowed up to hard max 500,
   must be >= 100), probe 15 s screening, backoff 50 (one full +50 step, MHz-equivalent), plateau threshold
   2.5 W, final soak **300 s** (`--soak-seconds 60` is faster/less conservative;
   `0` skips soak). For each GPU it generates candidate payloads from that
   card's own dump, applies each step, runs quick stress/verify probes, and stops
-  on a power plateau (<2.5 W gain), temperature/power safety limit, max offset,
+  on a power plateau (<2.5 W gain), temperature safety limit or >105% cap anomaly, max offset,
   or any fault (hash/ECC/Xid/temp/memory/guard latch). **Every stop (plateau,
-  thermal limit, power limit, reached max) applies a 50 safety backoff (one full +50 step)**
+  thermal limit, power >105% cap anomaly, reached max) applies a 50 safety backoff (one full +50 step)**
   (`chosen = max(+100, candidate - 30)`), so calibration never selects the
   exact top tested offset without margin. A fault backs off 30 from the last
   safe offset (abort if the +100 floor fails). After all GPUs settle it applies
@@ -276,7 +276,7 @@ If no matching GPUs are visible, the guard writes a standby baseline and runs un
 2. Record stock `nvidia-smi -q -d CLOCK,ECC,PAGE_RETIREMENT`, stock stress power, and existing Xid events.
 3. Run a **try-only install** at the uniform +100 default (CUDA toolkit/`nvcc` installed):
    `sudo ./install.sh --gpu0-dump /path/gpu0_vbios_backup.rom --gpu1-dump /path/gpu1_vbios_backup.rom`
-   or let smart calibration search offsets: add `--calibrate [--soak-seconds 300] [--max-offset 300]` (soak default 300; 60 = faster/less conservative; max-offset allowed up to 500).
+   or let smart calibration search offsets: add `--calibrate [--soak-seconds 300] [--max-offset 250]` (soak default 300; 60 = faster/less conservative; max-offset allowed up to 500).
    This builds payloads locally from the dumps, records stock hashes, applies the RAM override for this boot only, verifies and hard-stresses, and leaves persistent boot units disabled. Without `nvcc` it exits 1 without applying. `--no-apply` starts only the transient guard for inspection.
 4. After each offset step (or after calibration) run:
    - `sudo bee-undervolt verify` (all three hashes must match stock)
@@ -315,7 +315,7 @@ sudo reboot
 
 ![One-command install flow](../assets/install-flow.png)
 
-`install.sh` is the supported path and defaults to **try-before-boot at the uniform +100 floor**: it applies the RAM override for the current boot only, verifies and hard-stresses, and does **not** enable persistent boot units. `--calibrate` replaces the fixed floor with smart per-GPU calibration (quick probes, plateau/fault/limit stop, 50 safety backoff (one full +50 step) on every stop, default 300 s final soak; incompatible with offset flags, `--gpuN-payload`, and `--no-apply`; boot units remain disabled unless `--persist`). `--persist` opts into boot persistence after success; `--fan-discover` runs fan discovery after autoconfig.
+`install.sh` is the supported path and defaults to **try-before-boot at the uniform +100 floor**: it applies the RAM override for the current boot only, verifies and hard-stresses, and does **not** enable persistent boot units. `--calibrate` replaces the fixed floor with smart per-GPU calibration (15 s screening probes, plateau/fault/limit stop, 50 safety backoff (one full +50 step) on every stop, default 300 s final soak; incompatible with offset flags, `--gpuN-payload`, and `--no-apply`; boot units remain disabled unless `--persist`). `--persist` opts into boot persistence after success; `--fan-discover` runs fan discovery after autoconfig.
 
 - Checks repo files, root, `systemctl`, `python3` (and `/usr/bin/python3`), `nvidia-smi`, visible GPUs, and (unless `--no-apply`/`--force`) that no GPU compute processes are running.
 - `--calibrate` requires the nvcc-built stress/verify binary even with `--force`, rejects `--offset`/`--gpu*-offset`, `--gpuN-payload`, and `--no-apply`, and requires the user's own vBIOS dump for every detected GPU; it runs `bee-undervolt calibrate [--soak-seconds S] [--max-offset N]` before the installer's final verify + hard stress. With `--persist` success enables the four boot units afterward; otherwise boot units remain off.
@@ -340,7 +340,7 @@ sudo reboot
 | `--gpu0-offset N`, `--gpu1-offset N` | Explicit per-slot positive offsets; both default **`100`** (uniform floor; GPU index says nothing about silicon); explicit +200/+300 only after understanding risk |
 | `--calibrate` | Smart per-GPU search from uniform +100 floor (+50 steps, 15 s screening probes, 2.5 W plateau/fault stop, 50 backoff (one full +50 step)); runs `bee-undervolt calibrate`, then final verify + hard stress; incompatible with offset flags, `--gpuN-payload`, and `--no-apply`; requires own dumps for all GPUs and stress binary; boot units stay off unless `--persist` |
 | `--soak-seconds S` | With `--calibrate`: final soak seconds (default 300 from CLI; 60 = faster/less conservative; `0` skips soak); rejected without `--calibrate` |
-| `--max-offset N` | With `--calibrate`: max offset to try (default 300, allowed 100..500); rejected without `--calibrate` |
+| `--max-offset N` | With `--calibrate`: max offset to try (default 250, allowed 100..500); rejected without `--calibrate` |
 | `--gpu0-dump`..`--gpu3-dump FILE` | Full vBIOS dump for that card; payload built locally from it for the detected vBIOS + offset and checked against manifest metadata when a row matches; cannot combine with `--gpuN-payload` for the same GPU |
 | `--gpu0-payload`..`--gpu3-payload FILE` | Explicit payload for that GPU (from that card's own dump; copied as-is) |
 | `--stress-seconds S` | Non-negative number; default 30; `0` skips only the stress run (verify still runs when the binary exists) |
@@ -384,7 +384,7 @@ bee-undervolt status
 bee-undervolt verify [--save-stock]
 bee-undervolt stress [--hard] [--seconds S] [--mem-mb M] [--allow-busy]
 bee-undervolt apply [--force]
-bee-undervolt calibrate [--start-offset 100] [--max-offset 300] [--step 50] [--backoff 50] [--probe-seconds 15] [--soak-seconds 300] [--plateau-w 2.5] [--mem-mb 512] [--gpu0-dump F] .. [--gpu3-dump F] [--dry-run]
+bee-undervolt calibrate [--start-offset 100] [--max-offset 250] [--step 50] [--backoff 50] [--probe-seconds 15] [--soak-seconds 300] [--plateau-w 2.5] [--mem-mb 512] [--gpu0-dump F] .. [--gpu3-dump F] [--dry-run]
 bee-undervolt persist
 bee-undervolt autoconfig [--payload-dir DIR] [--conf-template FILE] [--gpu0-offset N] [--gpu1-offset M] [--gpu0-dump FILE] .. [--gpu3-dump FILE] [--gpu0-payload FILE] .. [--gpu3-payload FILE]
 bee-undervolt emergency-clear
@@ -397,7 +397,7 @@ Notes:
 - `verify` runs `bee_gpu_stress --mode verify --iters 20000` per GPU, validates the JSON report (mode/device/hash fields), and compares `tc_hash`, `fp64_hash`, `mem_hash` keyed by GPU UUID in `/etc/v100/bee-undervolt/stock_hashes.json`. An unreadable/corrupt reference file fails; a reference that exists but lacks this GPU's UUID fails. If the reference file is entirely missing, it prints a warning and cannot detect silent errors (not a pass); always save the reference while stock. `--save-stock` writes only if all GPUs verify cleanly.
 - `stress` requires root and `/etc/v100/undervolt.conf`, refuses if `/run/v100-guard/emergency.lock` exists, runs one `bee_gpu_stress` process per GPU, refuses busy GPUs unless `--allow-busy`, uses the minimum of guarded baseline and live ECC counters for deltas, warns when the guard service is inactive, checks ECC/retired pages, new Xid, temperature shutdown line, telemetry failures, and the guard lock every 0.5 s, kills children on fault/interrupt (exit 130 on interrupt), writes `/var/log/bee-undervolt-stress-<timestamp>.log`, and ends with `verify`.
 - `apply` pre-checks that configured payload files and `GPU<n>_BDF` entries exist and GPUs are visible/idle (unless `--force`), stops deadman timer/service, health, protection, and `nvidia-persistenced`, runs the injector (150 s timeout), then restarts `nvidia-persistenced` (warning only on failure), protection, health, and deadman timer. In try mode (units not enabled) these starts are transient and it never enables units. It returns 2 if injection fails (after restarting guard units) or if protection/health are not active afterwards.
-- `calibrate` runs the smart per-GPU search from the uniform +100 floor: generates candidate payloads from each card's own dump (`--gpuN-dump` or auto `/etc/v100/gpuN_vbios_backup.rom`), applies steps safely with guard active/restarted as needed, runs 15 s screening probes (`--probe-seconds`, default 15) in +50 steps (`--step`) to detect plateau (<2.5 W gain, `--plateau-w`)/fault. **Every stop (plateau, thermal limit, power limit, reached max) applies a 50 safety backoff (one full +50 step)** (`max(start_offset, candidate - backoff)`), as does a fault from the last safe offset; floor failure aborts. Final soak default **300 s** (`--soak-seconds`; 60 = faster/less conservative; `0` skips); soak failure backs off 50 and retries once. Other defaults: `--max-offset` 300 (explicit up to hard max 500, must be >= 100), `--start-offset` 100, `--mem-mb` 512 for probes (soak uses at least 1024). It updates `/etc/v100/undervolt.conf` with chosen per-GPU payloads/offsets and `GPU<n>_OFFSET`, leaves the chosen override applied for this boot, and never enables boot units. `--dry-run` prints the plan; `--help` lists flags. Prints `calibrate OK: GPU0=+... GPU1=+...` on success to `/var/log/bee-undervolt-calibrate-<ts>.log`.
+- `calibrate` runs the smart per-GPU search from the uniform +100 floor: generates candidate payloads from each card's own dump (`--gpuN-dump` or auto `/etc/v100/gpuN_vbios_backup.rom`), applies steps safely with guard active/restarted as needed, runs 15 s screening probes (`--probe-seconds`, default 15) in +50 steps (`--step`) to detect plateau (<2.5 W gain, `--plateau-w`)/fault. **Every stop (plateau, thermal limit, power >105% cap anomaly, reached max) applies a 50 safety backoff (one full +50 step)** (`max(start_offset, candidate - backoff)`), as does a fault from the last safe offset; floor failure aborts. Final soak default **300 s** (`--soak-seconds`; 60 = faster/less conservative; `0` skips); soak failure backs off 50 and retries once. Other defaults: `--max-offset` 250 (explicit up to hard max 500, must be >= 100), `--start-offset` 100, `--mem-mb` 512 for probes (soak uses at least 1024). It updates `/etc/v100/undervolt.conf` with chosen per-GPU payloads/offsets and `GPU<n>_OFFSET`, leaves the chosen override applied for this boot, and never enables boot units. `--dry-run` prints the plan; `--help` lists flags. Prints `calibrate OK: GPU0=+... GPU1=+...` on success to `/var/log/bee-undervolt-calibrate-<ts>.log`.
 - `persist` enables the four boot units (idempotent, no args, root), prints `persist OK: ...` on success / `persist FAILED ...` on error, and returns 0/2.
 - `emergency-clear` stops deadman timer/service and health, removes `emergency.lock` if present, restores `POWER_CAP_W` on every GPU, restarts `v100-dual-protection.service` so guard `--configure` records a fresh ECC/Xid baseline (preventing persistent aggregate ECC counters from immediately re-latching), restarts health and deadman timer, verifies both are active, and returns 2 on any failure. Aggregate double-bit counters can persist until driver reload; if a real fault recurs at the lower offset, revert to stock.
 - `uninstall --yes` disables/stops all five units (`v100-deadman.timer`, `v100-deadman.service`, `v100-dual-health.service`, `v100-dual-protection.service`, `v100-vfe-undervolt.service`) and removes `/etc/modprobe.d/zz-v100-vfe-undervolt.conf`; returns 2 if a unit stays active or removal fails. Without `--yes` it only prints instructions and returns 1.

@@ -185,7 +185,7 @@ after GPU1's +300 failure passed.
     requires the nvcc-built stress/verify binary (even with `--force`).
   - Already installed try: `sudo bee-undervolt calibrate [--soak-seconds S] [--max-offset N]`
     (also `--dry-run` / `--help`). Defaults: floor fixed at uniform **+100**
-    (`--start-offset`), step **+50** (`--step`), `--max-offset` default **300**
+    (`--start-offset`), step **+50** (`--step`), `--max-offset` default **250**
     (explicit up to hard max 500, must be >= 100), probe **15 s** screening
     (`--probe-seconds`), backoff **50** one full +50 step (`--backoff`), plateau threshold
     **2.5 W** (`--plateau-w`), `--soak-seconds 300` (`0` skips final soak;
@@ -196,7 +196,7 @@ after GPU1's +300 failure passed.
   - Algorithm: for each GPU independently, start at +100 and step +50 up to
     max-offset. Each step generates candidate payloads from that card's own
     dump, applies them, and runs a 15 s guarded screening stress/verify probe. Stop a GPU
-    when power gain plateaus (<2.5 W), temperature/power safety limits are
+    when power gain plateaus (<2.5 W), temperature safety limit or >105% cap anomalys are
     reached, max-offset is reached, or any fault occurs (hash mismatch,
     ECC/Xid/temperature/memory/guard latch). **Every stop (plateau, thermal
     limit, power limit, reached max) also applies the 50 backoff (one full +50 step)**
@@ -364,7 +364,7 @@ The default is try-only at the uniform +100 offset (no persistent boot units).
 Recommended longer stress: add `--stress-seconds 60`; add `--fan-discover` to
 run fan discovery and persist the detected fan mapping. To let the installer
 search offsets smartly, add `--calibrate` (optional `--soak-seconds 300`
-(default), `--max-offset 300` (allowed up to 500); incompatible with offset
+(default), `--max-offset 250` (allowed up to 500); incompatible with offset
 flags and `--no-apply`).
 
 Options:
@@ -375,7 +375,7 @@ Options:
 | `--gpu0-offset N`, `--gpu1-offset N` | Explicit per-slot offset override; both default **100** (GPU index says nothing about silicon) |
 | `--calibrate` | Smart per-GPU calibration starting at uniform +100 (runs `bee-undervolt calibrate`, then final verify + hard stress); incompatible with offset flags, `--gpuN-payload`, and `--no-apply`; needs own dumps for all GPUs and stress binary; boot units stay disabled unless `--persist` |
 | `--soak-seconds S` | With `--calibrate`: final soak seconds (default 300; 60 = faster/less conservative; `0` skips soak) |
-| `--max-offset N` | With `--calibrate`: max offset to try (default 300; up to 500 allowed; must be >= 100) |
+| `--max-offset N` | With `--calibrate`: max offset to try (default 250; up to 500 allowed; must be >= 100) |
 | `--gpu0-dump`..`--gpu3-dump FILE` | Full vBIOS dump for that GPU; installer builds a payload locally for the exact detected vBIOS + offset |
 | `--gpu0-payload`..`--gpu3-payload FILE` | Explicit prebuilt payload from that card's own dump (copied as-is; cannot combine with the matching dump flag) |
 | `--stress-seconds S` | Non-negative hard stress time (default 30; `0` skips stress, verify still runs) |
@@ -514,7 +514,7 @@ duty/RPM and guard logs to confirm the boot path works.
   (uninstall + reboot) and do not keep clearing the latch.
 - **Change offsets conservatively:** new/unknown cards start at the uniform
   +100 floor until soak passes, or use `sudo ./install.sh ... --calibrate` /
-  `sudo bee-undervolt calibrate --soak-seconds 300 --max-offset 300` (soak
+  `sudo bee-undervolt calibrate --soak-seconds 300 --max-offset 250` (soak
   default is 300). Manual overrides `--offset N` (all GPUs) or per-card
   `--gpu0-offset N --gpu1-offset N` are allowed; offsets are expected to differ
   per card (our rig currently runs GPU0 +200 / GPU1 +200). Then `verify` +
@@ -552,7 +552,7 @@ Run as root (`sudo`).
 | `bee-undervolt status` | Config summary, service active/enabled state, emergency lock, heartbeat, GPU telemetry, stock hash presence |
 | `bee-undervolt verify [--save-stock]` | Runs deterministic TC/FP64/HBM verify per GPU (+ extra HBM integrity passes) and compares UUID-keyed stock reference. `--save-stock` saves only if all GPUs verify (only on stock). Missing reference file warns (not a pass); unreadable or missing per-UUID reference fails |
 | `bee-undervolt stress [--hard] [--seconds S] [--mem-mb M] [--allow-busy]` | Refuses if emergency lock present or busy GPUs (unless `--allow-busy`). Default 60 s, 512 MiB, `mix`. `--hard` = 6 phases `mix,tc,mem,mix,tc,mem` (3 under 6 s) with 2 GiB default. `--mem-mb 0`/omitted = default; negative rejected. Monitors ECC/retired/Xid/temp/telemetry/guard-lock every 0.5 s; exits 0 pass, 2 fail, 130 interrupted |
-| `bee-undervolt calibrate [--soak-seconds S] [--max-offset N] [--dry-run]` | Smart per-GPU offset search from uniform +100 floor: +50 steps, 15 s screening probes, 2.5 W plateau/temp/power/max/fault stop with 50 safety backoff (one full +50 step) on every stop, 300 s decisive default final soak (`--soak-seconds`, 60 faster); `--max-offset` default 300 (hard max 500); updates `/etc/v100/undervolt.conf` with chosen per-GPU payloads/`GPU<n>_OFFSET`, leaves RAM override applied current boot, never enables boot units |
+| `bee-undervolt calibrate [--soak-seconds S] [--max-offset N] [--dry-run]` | Smart per-GPU offset search from uniform +100 floor: +50 steps, 15 s screening probes, 2.5 W plateau/temp/max/fault stop (>105% cap power anomaly also stops) with 50 safety backoff (one full +50 step) on every stop, 300 s decisive default final soak (`--soak-seconds`, 60 faster); `--max-offset` default 250 (hard max 500); updates `/etc/v100/undervolt.conf` with chosen per-GPU payloads/`GPU<n>_OFFSET`, leaves RAM override applied current boot, never enables boot units |
 | `bee-undervolt apply [--force]` | Apply RAM override now via injector; works in try mode with units not enabled (starts them transiently, never enables). Pre-checks payload/BDF/GPUs/busy; refuses emergency lock unless `--force`; nonzero if injection fails or guard/protection inactive |
 | `bee-undervolt persist` | Enable and verify the four persistent boot units (idempotent; returns 0/2) |
 | `bee-undervolt autoconfig [--gpu0-offset N] [--gpu1-offset M] [--gpu0-dump F] .. [--gpu3-dump F] [--gpu0-payload F] .. [--gpu3-payload F]` | Validate/plan all GPUs, build payloads from own dumps when given (or auto-detected backups), copy explicit payloads, atomically write `/etc/v100/undervolt.conf`; default uniform +100; fail closed on unknown vBIOS/missing payload |
@@ -577,7 +577,7 @@ Run as root (`sudo`).
 | `--gpu0-payload` and `--gpu0-dump` both given | Invalid combination | Pick one source per GPU (`--gpuN-dump` or `--gpuN-payload`, not both) |
 | `--calibrate` with `--offset`/`--gpu*-offset`, `--gpuN-payload`, or `--no-apply` rejected | Calibration chooses offsets itself from own dumps and applies on current boot | Remove the offset/`--gpuN-payload`/`--no-apply` flags and supply own dumps (`--gpuN-dump` or backups); use `--calibrate [--soak-seconds S] [--max-offset N]`; add `--persist` only after success |
 | `--soak-seconds`/`--max-offset` without `--calibrate` rejected | Calibration-only options | Add `--calibrate` or use `bee-undervolt calibrate` directly after a try install |
-| `--max-offset must be >= 100` / above 500 | Calibration floor is uniform +100, hard max 500 | Use a max offset between 100 and 500 (default 300) |
+| `--max-offset must be >= 100` / above 500 | Calibration floor is uniform +100, hard max 500 | Use a max offset between 100 and 500 (default 250) |
 | Calibration fails / exits nonzero | Fault, mismatch, or no payload generated during search | Do not persist; inspect calibration output and `/var/log/bee-undervolt-calibrate-*.log` + guard log. If an emergency latch exists, inspect logs and `emergency-clear`; try lower `--max-offset`, fix dump/payload, or revert to the +100 floor and soak 300 s manually |
 | `--check-dump` fails | Wrong/bad dump or vBIOS mismatch | Re-dump the card's own full vBIOS with NVFlash `--save` or Linux sysfs ROM; check `nvidia-smi` vBIOS matches `--vbios`; never reuse another card's dump/payload |
 | V100S has no manifest row / V100S layout unsupported | V100S is not in our reference manifest and we have no V100S hardware on our rig | Dump that V100S card's own vBIOS, verify with `--check-dump --vbios VER`, supply `--gpuN-dump`/explicit payload; unsupported layouts fail closed. V100S is untested here: uniform +100 floor, verify + hard stress + calibrate (300 s soak), back off on any anomaly; no measured V100S savings claims |

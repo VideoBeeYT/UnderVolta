@@ -134,14 +134,14 @@ If backups are at `/etc/v100/gpu0_vbios_backup.rom` and `gpu1_vbios_backup.rom`,
 ```bash
 sudo ./install.sh --gpu0-dump /etc/v100/gpu0_vbios_backup.rom --gpu1-dump /etc/v100/gpu1_vbios_backup.rom --calibrate
 # optional: --soak-seconds 300 (default; 60 = faster, less conservative)
-#           --max-offset 300 (default; explicit up to 500, must be >= 100)
+#           --max-offset 250 (default; explicit up to 500, must be >= 100)
 # after an already-installed try: sudo bee-undervolt calibrate [--soak-seconds S] [--max-offset N]
 ```
 
 Calibration starts every GPU at the uniform **+100** floor and searches per GPU
-in +50 steps up to `--max-offset` (default 300, max 500). Each step generates
+in +50 steps up to `--max-offset` (default 250, max 500). Each step generates
 candidate payloads from that card's own dump and runs a 15 s guarded screening stress/verify probe. Stepping stops on a power plateau (<2.5 W gain), a
-temperature/power safety limit, reaching max offset, or any
+temperature safety limit or >105% cap anomaly, reaching max offset, or any
 hash/ECC/Xid/temp/memory fault. **Every stop (including plateau, limits and
 reached-max) applies a 50 safety backoff, one full +50 step** (`chosen =
 max(+100, candidate - 50)`), so calibration never selects the exact top tested offset without margin;
@@ -191,7 +191,7 @@ sudo bee-undervolt uninstall --yes
 | `status` | GPU, vBIOS, power, ECC, services, guard heartbeat, emergency lock |
 | `verify` | Compare TC/FP64/HBM hashes with the saved stock reference (save while stock with `--save-stock`) |
 | `stress` | Hard 6-phase stress test with ECC/Xid/temperature/memory checks + final `verify` (refuses if an emergency latch is active) |
-| `calibrate` | Smart per-GPU offset search from uniform +100 floor: +50 steps, 15 s screening probes, plateau/fault stop, 50 backoff (one full step) on every stop, 300 s decisive final soak default (`--soak-seconds`, `--max-offset` default 300/max 500, `--dry-run`, `--help`) |
+| `calibrate` | Smart per-GPU offset search from uniform +100 floor: +50 steps, 15 s screening probes, plateau/fault stop, 50 backoff (one full step) on every stop, 300 s decisive final soak default (`--soak-seconds`, `--max-offset` default 250/max 500, `--dry-run`, `--help`) |
 | `apply` | Apply the RAM override now (starts guard transiently; does not enable boot persistence) |
 | `persist` | Enable the four boot units after validation (`install.sh --persist` also does this after success) |
 | `emergency-clear` | Clear guard latch, restore power cap, refresh guard baseline via `v100-dual-protection.service` reconfigure, restart guard + deadman |

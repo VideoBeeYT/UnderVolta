@@ -299,7 +299,7 @@ class BeeUndervoltTests(unittest.TestCase):
         self.assertEqual(mod.DEFAULT_GPU0_OFFSET, 100)
         self.assertEqual(mod.DEFAULT_GPU1_OFFSET, 100)
         self.assertEqual(mod.CALIBRATE_DEFAULT_START, 100)
-        self.assertEqual(mod.CALIBRATE_DEFAULT_MAX, 300)
+        self.assertEqual(mod.CALIBRATE_DEFAULT_MAX, 250)
         ap = mod.build_parser()
         a = ap.parse_args(["autoconfig"])
         self.assertEqual(a.gpu0_offset, 100)
@@ -325,7 +325,7 @@ class BeeUndervoltTests(unittest.TestCase):
         a = ap.parse_args(["calibrate"])
         self.assertIs(a.func, mod.cmd_calibrate)
         self.assertEqual(a.start_offset, 100)
-        self.assertEqual(a.max_offset, 300)
+        self.assertEqual(a.max_offset, 250)
         self.assertEqual(a.step, 50)
         self.assertEqual(a.probe_seconds, 15.0)
         self.assertEqual(a.soak_seconds, 300.0)
@@ -884,8 +884,8 @@ GPU_NAME_MATCH=V100
                            capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("calibrate dry-run: plan only, no changes will be made", r.stdout)
-        self.assertIn("start=+100 max=+300 step=+50 probe=15.0s soak=300.0s backoff=50", r.stdout)
-        self.assertIn("+100, +150, +200, +250, +300", r.stdout)
+        self.assertIn("start=+100 max=+250 step=+50 probe=15.0s soak=300.0s backoff=50", r.stdout)
+        self.assertIn("+100, +150, +200, +250", r.stdout)
         self.assertIn("dry-run complete; nothing changed", r.stdout)
         r = subprocess.run([sys.executable, str(SCRIPT), "calibrate", "--dry-run",
                             "--max-offset", "450", "--step", "75"],
