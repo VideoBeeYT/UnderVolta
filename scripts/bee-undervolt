@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""bee-undervolt â€” manage BeeUndervolt-V100 (RAM VFE undervolt + guard + stress).
+"""bee-undervolt -- manage BeeUndervolt-V100 (RAM VFE undervolt + guard + stress).
 
 Typical use:
   sudo bee-undervolt status
@@ -31,29 +31,79 @@ DATA_DIR = Path("/etc/v100/bee-undervolt")
 STOCK_HASHES = DATA_DIR / "stock_hashes.json"
 STRESS_BIN = Path("/usr/local/libexec/bee-undervolt/bee_gpu_stress")
 INJECT = Path("/usr/local/sbin/v100-vfe-undervolt.sh")
-SMI = "/usr/bin/nvidia-smi"
+SMI = shutil.which("nvidia-smi") or "/usr/bin/nvidia-smi"
+MODPROBE_BLOCK = Path("/etc/modprobe.d/zz-v100-vfe-undervolt.conf")
 
 UNITS_STOP_FOR_APPLY = [
     "v100-deadman.timer", "v100-deadman.service", "v100-dual-health.service",
     "v100-dual-protection.service", "nvidia-persistenced.service",
 ]
 UNITS_START_AFTER_APPLY = [
+    "nvidia-persistenced.service",
     "v100-dual-protection.service", "v100-dual-health.service", "v100-deadman.timer",
 ]
 
+CONF_ORDER = [
+    "GPU0_BDF", "GPU0_PAYLOAD", "GPU1_BDF", "GPU1_PAYLOAD", "GPU2_BDF", "GPU2_PAYLOAD",
+    "GPU3_BDF", "GPU3_PAYLOAD", "POWER_CAP_W", "POWER_SAFE_W", "ECC_ENFORCE", "SM_CLOCK_LOCK",
+    "FAN_PATH", "FAN_PWM", "FAN_CHANNELS", "TEMP_WARM_C", "TEMP_HOT_C", "TEMP_CRIT_C",
+    "TEMP_SHUTDOWN_C", "MEM_TEMP_SHUTDOWN_C", "TEMP_RECOVER_C", "POLL_SECONDS",
+    "ECC_FAST_MS", "GPU_NAME_MATCH", "GPU_COUNT", "STOP_UNITS", "NVIDIA_SMI",
+]
+CONF_DEFAULTS = {
+    "POWER_CAP_W": "200",
+    "POWER_SAFE_W": "100",
+    "ECC_ENFORCE": "1",
+    "SM_CLOCK_LOCK": "1380,1380",
+    "FAN_PATH": "auto",
+    "FAN_PWM": "217",
+    "GPU_NAME_MATCH": "V100",
+}
+STRESS_JSON_PREFIX = "BEE_STRESS_JSON "
+
+
+class UndervoltError(Exception):
+    pass
+
+
+def utc_stamp():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_conf_template(text):
+    out = {}
+    for raw in text.splitlines():
+        s = raw.strip()
+        if not s or s.startswith("#") or "=" not in s:
+            continue
+        k, v = s.split("=", 1)
+        k = k.strip()
+        if not k:
+            continue
+        out[k] = v.strip()
+    return out
+
 
 def load_conf():
-    cfg = {}
     try:
-        for raw in CONF.read_text().splitlines():
-            line = raw.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            k, v = line.split("=", 1)
-            cfg[k.strip()] = v.strip().strip('"').strip("'")
+        return parse_conf_template(CONF.read_text())
     except OSError:
-        pass
-    return cfg
+        return {}
+
+
+def write_atomic(path, text):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(".%s.tmp.%d" % (path.name, os.getpid()))
+    try:
+        tmp.write_text(text)
+        os.replace(str(tmp), str(path))
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
 
 
 def run(cmd, timeout=20, check=False):
@@ -62,7 +112,10 @@ def run(cmd, timeout=20, check=False):
         if check and p.returncode != 0:
             raise RuntimeError("%s failed: %s" % (" ".join(cmd), (p.stderr or p.stdout).strip()))
         return p
-    except FileNotFoundError as e:
+    except subprocess.TimeoutExpired as e:
+        out = e.stdout if isinstance(e.stdout, str) else ""
+        return subprocess.CompletedProcess(cmd, 124, out, "timeout after %ss" % timeout)
+    except (OSError, subprocess.SubprocessError) as e:
         return subprocess.CompletedProcess(cmd, 127, "", str(e))
 
 
@@ -80,13 +133,25 @@ def require_conf():
 
 def norm_bdf(bdf):
     """Normalize PCI BDF to 4-hex-digit domain (0000:02:00.0) as Linux /proc uses."""
-    b = bdf.strip().lower()
+    b = str(bdf).strip().lower()
     parts = b.split(":")
     if len(parts) == 3:
         try:
-            return "%04x:%s:%s" % (int(parts[0], 16) & 0xffff, parts[1].zfill(2), parts[2].zfill(2))
+            dom = int(parts[0], 16) & 0xffff
+            bus = int(parts[1], 16)
+            devfn = parts[2]
+            if "." in devfn:
+                dev_s, fn_s = devfn.split(".", 1)
+                dev = int(dev_s, 16)
+                fn = int(fn_s, 10)
+            else:
+                dev = int(devfn, 16)
+                fn = 0
+            return "%04x:%02x:%02x.%d" % (dom, bus, dev, fn)
         except Exception:
             return b
+    if len(parts) == 2:
+        return norm_bdf("0000:" + b)
     return b
 
 
@@ -100,10 +165,11 @@ def collect_gpus():
         if len(parts) == 12:
             parts[1] = norm_bdf(parts[1])
             out.append(dict(zip(fields.split(","), parts)))
+    out.sort(key=lambda x: int(x["index"]))
     return out
 
 
-def ecc_state(gpus):
+def ecc_state(gpus=None):
     fields = ("index,ecc.errors.corrected.volatile.total,ecc.errors.uncorrected.volatile.total,"
               "ecc.errors.corrected.aggregate.total,ecc.errors.uncorrected.aggregate.total,"
               "retired_pages.single_bit_ecc.count,retired_pages.double_bit_ecc.count,retired_pages.pending")
@@ -114,6 +180,40 @@ def ecc_state(gpus):
         if len(parts) == 8:
             st[parts[0]] = parts[1:]
     return st
+
+
+def merge_ecc_baseline(current, gpus, guard_baseline):
+    """Combine live ECC counters with the guard's boot baseline.
+
+    Returns a copy of `current` (index -> [vol_corr, vol_uncorr, agg_corr,
+    agg_uncorr, retired_s, retired_d, pending]) lowered to the guard baseline
+    where the guard recorded a lower value, so errors that happened after the
+    guard configured but before stress started are still flagged as new.
+    """
+    eff = {str(k): list(v) for k, v in current.items()}
+    if not isinstance(guard_baseline, dict):
+        return eff
+    need = ("vol_corr", "vol_uncorr", "agg_corr", "agg_uncorr", "retired_s", "retired_d")
+    for g in gpus:
+        idx = str(g["index"])
+        uuid = g.get("uuid")
+        cur = eff.get(idx)
+        gb = guard_baseline.get(uuid) if uuid else None
+        if not cur or not isinstance(gb, dict):
+            continue
+        if any(k not in gb for k in need):
+            continue
+        try:
+            gvals = [int(gb[k]) for k in need]
+            for i in range(6):
+                cv = int(float(cur[i]))
+                gv = gvals[i]
+                cur[i] = str(min(cv, gv))
+            if "pending" in gb:
+                cur[6] = "Yes" if bool(gb.get("pending", False)) else "No"
+        except Exception:
+            continue
+    return eff
 
 
 def hash_file(path):
@@ -131,106 +231,195 @@ def systemd_active(unit):
     return run(["systemctl", "is-active", "--quiet", unit], timeout=5).returncode == 0
 
 
+def parse_manifest(text):
+    """Parse payloads/manifest.tsv into {(vbios, offset, hint): (file, sha256, bytes)}."""
+    entries = {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or line.startswith("VBIOS"):
+            continue
+        parts = line.split("\t")
+        if len(parts) < 6:
+            continue
+        try:
+            offset = int(parts[1].strip())
+            size = int(parts[5].strip())
+        except ValueError:
+            continue
+        vbios = parts[0].strip().upper()
+        hint = parts[2].strip()
+        fname = parts[3].strip()
+        sha = parts[4].strip().lower()
+        if not vbios or not fname:
+            continue
+        entries[(vbios, offset, hint)] = (fname, sha, size)
+    return entries
+
+
+def match_payload(manifest, vbios, offset, hint):
+    """Pick the manifest payload for vbios+offset; prefer exact GPU hint."""
+    vbios_n = str(vbios).strip().upper()
+    want_hint = str(hint)
+    fallback = None
+    for (mvb, moff, mhint), val in manifest.items():
+        if mvb != vbios_n or moff != int(offset):
+            continue
+        if mhint == want_hint:
+            return val
+        if fallback is None:
+            fallback = val
+    return fallback
+
+
+def validate_offset(name, val):
+    if val <= 0:
+        raise UndervoltError("%s must be a positive MHz-equivalent VFE offset, got %d" % (name, val))
+
+
+def plan_payloads(gpus, manifest, pdir, gpu0_offset, gpu1_offset, gpu0_payload="", gpu1_payload=""):
+    """Validate GPUs and choose payload files without touching the filesystem."""
+    if not gpus:
+        raise UndervoltError("no GPUs visible")
+    if len(gpus) > 4:
+        raise UndervoltError("found %d GPUs; only 1-4 GPUs are supported" % len(gpus))
+    try:
+        ordered = sorted(gpus, key=lambda x: int(x["index"]))
+    except (KeyError, ValueError):
+        raise UndervoltError("GPU list has invalid index values")
+    idxs = [int(g["index"]) for g in ordered]
+    if idxs != list(range(len(ordered))):
+        raise UndervoltError("GPU indices are not contiguous from 0: %s" % ", ".join(str(i) for i in idxs))
+    validate_offset("--gpu0-offset", gpu0_offset)
+    validate_offset("--gpu1-offset", gpu1_offset)
+    plan = []
+    for g in ordered:
+        idx = int(g["index"])
+        name = g.get("name", "")
+        vbios = g.get("vbios_version", "")
+        bdf = norm_bdf(g.get("pci.bus_id", ""))
+        if "V100" not in name:
+            raise UndervoltError("GPU%d is %r, not a Tesla V100" % (idx, name))
+        if idx == 0:
+            offset = gpu0_offset
+            explicit = gpu0_payload or ""
+        elif idx == 1:
+            offset = gpu1_offset
+            explicit = gpu1_payload or ""
+        else:
+            offset = gpu1_offset
+            explicit = ""
+        sha = None
+        size = None
+        if explicit:
+            src = Path(explicit).expanduser().resolve()
+            if not src.is_file():
+                raise UndervoltError("explicit payload for GPU%d not found: %s" % (idx, src))
+            if src.stat().st_size <= 0:
+                raise UndervoltError("explicit payload for GPU%d is empty: %s" % (idx, src))
+        else:
+            choice = match_payload(manifest, vbios, offset, idx)
+            if choice is None:
+                avail = sorted("%s %s (+%d)" % (k[0], k[2], k[1]) for k in manifest)
+                raise UndervoltError(
+                    "no payload for GPU%d VBIOS %s requested offset +%d.\n"
+                    "Available manifest entries: %s\n"
+                    "Use --gpu0-offset/--gpu1-offset or --gpu0-payload/--gpu1-payload, "
+                    "or generate a payload for your own VBIOS (docs/TECHNICAL.md)."
+                    % (idx, vbios, offset, "; ".join(avail)))
+            fname, sha, size = choice
+            rel = Path(fname)
+            if not fname or rel.is_absolute() or ".." in rel.parts:
+                raise UndervoltError("invalid manifest payload path: %r" % fname)
+            src = (Path(pdir) / rel).resolve()
+            if not src.is_file():
+                raise UndervoltError("manifest payload missing: %s" % src)
+            actual_size = src.stat().st_size
+            if size and actual_size != size:
+                raise UndervoltError("size mismatch for %s (got %d, expected %d)" % (src, actual_size, size))
+            got_sha = hash_file(str(src))
+            if sha and got_sha != sha:
+                raise UndervoltError("SHA256 mismatch for %s (got %s, expected %s)" % (src, got_sha, sha))
+        dest_name = src.name
+        if not dest_name.startswith("gpu%d_" % idx):
+            dest_name = "gpu%d_%s" % (idx, dest_name)
+        plan.append({
+            "idx": idx, "bdf": bdf, "vbios": vbios, "offset": int(offset),
+            "src": str(src), "dest_name": dest_name, "sha": sha, "size": size,
+            "explicit": bool(explicit),
+        })
+    return plan
+
+
+def render_conf(conf_lines, gpu_count, timestamp=None):
+    """Render the final undervolt.conf text for gpu_count (1-4) GPUs."""
+    lines_map = dict(conf_lines)
+    for i in range(gpu_count, 4):
+        lines_map.pop("GPU%d_BDF" % i, None)
+        lines_map.pop("GPU%d_PAYLOAD" % i, None)
+    for k, v in CONF_DEFAULTS.items():
+        lines_map.setdefault(k, v)
+    lines_map["GPU_COUNT"] = str(gpu_count)
+    if timestamp is None:
+        timestamp = utc_stamp()
+    out = ["# Auto-generated by bee-undervolt autoconfig on %s" % timestamp]
+    for k in CONF_ORDER:
+        if k in lines_map:
+            out.append("%s=%s" % (k, lines_map[k]))
+    for k, v in lines_map.items():
+        if k not in CONF_ORDER:
+            out.append("%s=%s" % (k, v))
+    return "\n".join(out) + "\n"
+
+
 def cmd_autoconfig(args):
     need_root()
     pdir = Path(args.payload_dir).resolve()
     gpus = collect_gpus()
     if not gpus:
         sys.exit("autoconfig: no GPUs visible")
-    # manifest lookup
-    manifest = {}
     try:
-        for raw in (pdir / "manifest.tsv").read_text().splitlines():
-            if not raw.strip() or raw.startswith("#") or raw.startswith("VBIOS"):
-                continue
-            parts = raw.split("\t")
-            if len(parts) >= 6:
-                manifest[(parts[0], int(parts[1]), parts[2])] = (parts[3], parts[4], int(parts[5]))
+        manifest = parse_manifest((pdir / "manifest.tsv").read_text())
     except OSError:
         sys.exit("autoconfig: missing %s/manifest.tsv" % pdir)
+    if not manifest:
+        sys.exit("autoconfig: %s/manifest.tsv has no valid entries" % pdir)
+    try:
+        plan = plan_payloads(gpus, manifest, pdir,
+                             args.gpu0_offset, args.gpu1_offset,
+                             args.gpu0_payload, args.gpu1_payload)
+    except UndervoltError as e:
+        sys.exit("autoconfig: %s" % e)
     etc = Path("/etc/v100")
     etc.mkdir(parents=True, exist_ok=True)
-    conf_lines = {}
     template = Path(args.conf_template)
     try:
-        for raw in template.read_text().splitlines():
-            if "=" in raw and not raw.lstrip().startswith("#"):
-                k, v = raw.split("=", 1)
-                conf_lines[k.strip()] = v.strip()
+        conf_lines = parse_conf_template(template.read_text())
     except OSError:
         conf_lines = {}
     chosen = []
-    for g in sorted(gpus, key=lambda x: int(x["index"])):
-        idx = int(g["index"])
-        vbios = g["vbios_version"]
-        if "V100" not in g["name"]:
-            sys.exit("autoconfig: GPU%s is %r, not a Tesla V100" % (idx, g["name"]))
-        if idx == 0:
-            offset = args.gpu0_offset
-            explicit = args.gpu0_payload
-        else:
-            offset = args.gpu1_offset
-            explicit = args.gpu1_payload if idx == 1 else None
-        if explicit:
-            src = Path(explicit).resolve()
-            if not src.is_file():
-                sys.exit("autoconfig: explicit payload for GPU%s not found: %s" % (idx, src))
-            dest_name = src.name
-        else:
-            choice = None
-            for (mvb, moff, hint), val in manifest.items():
-                if mvb == vbios and moff == offset:
-                    if hint == str(idx) or choice is None:
-                        choice = val
-                        if hint == str(idx):
-                            break
-            if choice is None:
-                avail = sorted("%s %s (+%d)" % (k[0], k[2], k[1]) for k in manifest)
-                sys.exit("autoconfig: no payload for GPU%s VBIOS %s requested offset +%d.\n"
-                         "Available manifest entries: %s\n"
-                         "Use --gpu0-offset/--gpu1-offset or --gpu0-payload/--gpu1-payload, "
-                         "or generate a payload for your own VBIOS (docs/TECHNICAL.md)."
-                         % (idx, vbios, offset, "; ".join(avail)))
-            src, sha, size = choice, None, None
-            src = pdir / choice[0]
-            sha, size = choice[1], choice[2]
-            if not src.is_file():
-                sys.exit("autoconfig: manifest payload missing: %s" % src)
-            got_sha = hash_file(str(src))
-            if sha and got_sha != sha:
-                sys.exit("autoconfig: SHA256 mismatch for %s (got %s, expected %s)" % (src, got_sha, sha))
-            dest_name = src.name
-        dest = etc / ("gpu%d_%s" % (idx, dest_name) if not dest_name.startswith("gpu%d_" % idx) else dest_name)
-        shutil.copy2(str(src), str(dest))
-        os.chmod(str(dest), 0o644)
-        chosen.append((idx, g["pci.bus_id"], vbios, offset, str(dest), hash_file(str(dest))))
-        conf_lines["GPU%d_BDF" % idx] = g["pci.bus_id"]
-        conf_lines["GPU%d_PAYLOAD" % idx] = str(dest)
-    # remove stale GPU slots beyond detected count
-    for i in range(len(gpus), 4):
-        conf_lines.pop("GPU%d_BDF" % i, None)
-        conf_lines.pop("GPU%d_PAYLOAD" % i, None)
-    conf_lines.setdefault("POWER_CAP_W", "200")
-    conf_lines.setdefault("POWER_SAFE_W", "100")
-    conf_lines.setdefault("ECC_ENFORCE", "1")
-    conf_lines.setdefault("SM_CLOCK_LOCK", "1380,1380")
-    conf_lines.setdefault("FAN_PATH", "auto")
-    conf_lines.setdefault("FAN_PWM", "217")
-    conf_lines.setdefault("GPU_NAME_MATCH", "V100")
-    conf_lines["GPU_COUNT"] = str(len(gpus))
-    order = ["GPU0_BDF", "GPU0_PAYLOAD", "GPU1_BDF", "GPU1_PAYLOAD", "GPU2_BDF", "GPU2_PAYLOAD",
-             "GPU3_BDF", "GPU3_PAYLOAD", "POWER_CAP_W", "POWER_SAFE_W", "ECC_ENFORCE", "SM_CLOCK_LOCK",
-             "FAN_PATH", "FAN_PWM", "FAN_CHANNELS", "TEMP_WARM_C", "TEMP_HOT_C", "TEMP_CRIT_C",
-             "TEMP_SHUTDOWN_C", "MEM_TEMP_SHUTDOWN_C", "TEMP_RECOVER_C", "POLL_SECONDS",
-             "ECC_FAST_MS", "GPU_NAME_MATCH", "GPU_COUNT", "STOP_UNITS", "NVIDIA_SMI"]
-    lines = ["# Auto-generated by bee-undervolt autoconfig on %s" % datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")]
-    for k in order:
-        if k in conf_lines:
-            lines.append("%s=%s" % (k, conf_lines[k]))
-    for k, v in conf_lines.items():
-        if k not in order:
-            lines.append("%s=%s" % (k, v))
-    CONF.write_text("\n".join(lines) + "\n")
+    try:
+        for p in plan:
+            src = Path(p["src"])
+            dest = etc / p["dest_name"]
+            if src.resolve() != dest.resolve():
+                shutil.copy2(str(src), str(dest))
+                os.chmod(str(dest), 0o644)
+            got = hash_file(str(dest))
+            if got is None:
+                raise UndervoltError("could not read copied payload %s" % dest)
+            if p["sha"] and got.lower() != p["sha"].lower():
+                raise UndervoltError("SHA256 mismatch after copy for %s (got %s, expected %s)"
+                                     % (dest, got, p["sha"]))
+            chosen.append((p["idx"], p["bdf"], p["vbios"], p["offset"], str(dest), got))
+            conf_lines["GPU%d_BDF" % p["idx"]] = p["bdf"]
+            conf_lines["GPU%d_PAYLOAD" % p["idx"]] = str(dest)
+    except (OSError, UndervoltError) as e:
+        sys.exit("autoconfig: failed to install payloads (%s); %s not modified" % (e, CONF))
+    text = render_conf(conf_lines, len(plan), utc_stamp())
+    try:
+        write_atomic(CONF, text)
+    except OSError as e:
+        sys.exit("autoconfig: failed to write %s: %s" % (CONF, e))
     print("autoconfig: wrote %s" % CONF)
     for c in chosen:
         print("  GPU%d %s vbios=%s offset=+%d -> %s sha256=%s" % c)
@@ -243,14 +432,19 @@ def cmd_status(args):
         print("config: missing (%s)" % CONF)
     else:
         print("config: %s" % CONF)
-        for key in ("GPU0_PAYLOAD", "GPU1_PAYLOAD", "POWER_CAP_W", "SM_CLOCK_LOCK", "FAN_PWM", "ECC_ENFORCE"):
+        for i in range(4):
+            for suffix in ("BDF", "PAYLOAD"):
+                key = "GPU%d_%s" % (i, suffix)
+                if key in cfg:
+                    print("  %-16s %s" % (key + ":", cfg[key]))
+        for key in ("POWER_CAP_W", "SM_CLOCK_LOCK", "FAN_PWM", "ECC_ENFORCE"):
             if key in cfg:
                 print("  %-16s %s" % (key + ":", cfg[key]))
     print("\nservices:")
     for u in ("v100-vfe-undervolt.service", "v100-dual-protection.service",
               "v100-dual-health.service", "v100-deadman.timer"):
         print("  %-32s %s" % (u, "active" if systemd_active(u) else "inactive"))
-    print("  emergency.lock: %s" % ("PRESENT â€” GPU work latched; run 'sudo bee-undervolt emergency-clear'"
+    print("  emergency.lock: %s" % ("PRESENT - GPU work latched; run 'sudo bee-undervolt emergency-clear'"
                                     if EMERG_LOCK.exists() else "clear"))
     if HEARTBEAT.exists():
         try:
@@ -272,10 +466,10 @@ def cmd_status(args):
 
 
 def parse_verify_line(stdout):
-    for line in stdout.splitlines():
-        if line.startswith("BEE_STRESS_JSON "):
+    for line in (stdout or "").splitlines():
+        if line.startswith(STRESS_JSON_PREFIX):
             try:
-                return json.loads(line[len("BEE_STRESS_JSON "):])
+                return json.loads(line[len(STRESS_JSON_PREFIX):])
             except Exception:
                 pass
     return None
@@ -283,48 +477,91 @@ def parse_verify_line(stdout):
 
 def ensure_stress_bin():
     if not STRESS_BIN.exists():
-        sys.exit("missing %s â€” rerun 'sudo ./install.sh' (needs nvcc to build it)" % STRESS_BIN)
+        sys.exit("missing %s - rerun 'sudo ./install.sh' (needs nvcc to build it)" % STRESS_BIN)
 
 
 def cmd_verify(args):
+    need_root()
     ensure_stress_bin()
     gpus = collect_gpus()
+    if not gpus:
+        sys.exit("verify: no GPUs visible")
+    save_stock = bool(getattr(args, "save_stock", False))
     by_uuid = {}
-    if STOCK_HASHES.exists() and not args.save_stock:
-        try:
-            by_uuid = json.loads(STOCK_HASHES.read_text()).get("by_uuid", {})
-        except Exception:
-            by_uuid = {}
-    results = {"timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "by_uuid": {}, "ok": True}
     failed = False
+    ref_corrupt = False
+    if STOCK_HASHES.exists() and not save_stock:
+        try:
+            ref_data = json.loads(STOCK_HASHES.read_text())
+            by_uuid = ref_data.get("by_uuid", {})
+            if not isinstance(by_uuid, dict):
+                raise ValueError("by_uuid is not an object")
+        except Exception as e:
+            print("ERROR: stock reference %s is unreadable: %s" % (STOCK_HASHES, e))
+            by_uuid = {}
+            failed = True
+            ref_corrupt = True
+    results = {"timestamp": utc_stamp(), "by_uuid": {}, "ok": True}
     for g in gpus:
         idx = int(g["index"])
-        p = run([str(STRESS_BIN), "--device", str(idx), "--mode", "verify", "--iters", "20000"], timeout=120)
+        p = run([str(STRESS_BIN), "--device", str(idx), "--mode", "verify", "--iters", "20000"], timeout=180)
         j = parse_verify_line(p.stdout)
-        if p.returncode != 0 or not j or not j.get("ok"):
-            print("GPU%s %s VERIFY FAILED rc=%s %s" % (idx, g["pci.bus_id"], p.returncode, (p.stderr or p.stdout)[-400:]))
+        bad = None
+        if p.returncode != 0:
+            bad = "rc=%s %s" % (p.returncode, (p.stderr or p.stdout or "")[-400:])
+        elif not j or not isinstance(j, dict):
+            bad = "missing BEE_STRESS_JSON report"
+        elif not j.get("ok"):
+            bad = "ok=false mem_errors=%s" % j.get("mem_errors")
+        elif j.get("mode") != "verify" or j.get("device") != idx:
+            bad = "unexpected report mode/device: %r" % ({k: j.get(k) for k in ("mode", "device")},)
+        elif any(not isinstance(j.get(k), str) or not j.get(k) for k in ("tc_hash", "fp64_hash", "mem_hash")):
+            bad = "missing hash fields in report"
+        if bad:
+            print("GPU%s %s VERIFY FAILED %s" % (idx, g["pci.bus_id"], bad))
             failed = True
             continue
         j.update({"uuid": g["uuid"], "pci.bus_id": g["pci.bus_id"], "vbios": g["vbios_version"]})
         results["by_uuid"][g["uuid"]] = j
-        print("GPU%s %s tc=%s fp64=%s mem=%s mem_errs=%s %s"
-              % (idx, g["pci.bus_id"], j["tc_hash"], j["fp64_hash"], j["mem_hash"], j["mem_errors"],
-                 "OK" if args.save_stock or g["uuid"] not in by_uuid else ""))
-        if not args.save_stock and g["uuid"] in by_uuid:
-            ref = by_uuid[g["uuid"]]
-            for k in ("tc_hash", "fp64_hash", "mem_hash"):
-                if j.get(k) != ref.get(k):
-                    print("  MISMATCH %s: got %s expected %s (STOCK vs UNDERVOLT!)" % (k, j.get(k), ref.get(k)))
+        ref = by_uuid.get(g["uuid"]) if not save_stock else None
+        status = "saved" if save_stock else ("no-reference" if ref is None or ref_corrupt else "compare")
+        print("GPU%s %s tc=%s fp64=%s mem=%s mem_errs=%s [%s]"
+              % (idx, g["pci.bus_id"], j.get("tc_hash"), j.get("fp64_hash"), j.get("mem_hash"),
+                 j.get("mem_errors"), status))
+        if not save_stock:
+            if ref is None and not ref_corrupt:
+                if by_uuid:
+                    print("  ERROR: no stock reference for GPU%s uuid %s (re-record with verify --save-stock on stock)"
+                          % (idx, g["uuid"]))
                     failed = True
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    if args.save_stock:
-        STOCK_HASHES.write_text(json.dumps(results, indent=2))
-        print("saved stock reference hashes -> %s" % STOCK_HASHES)
-    else:
-        if not by_uuid:
-            print("WARNING: no stock reference hashes yet; run 'sudo bee-undervolt verify --save-stock' on stock firmware")
-        results["ok"] = not failed
-        (DATA_DIR / "last_verify.json").write_text(json.dumps(results, indent=2))
+            elif ref is not None:
+                for k in ("tc_hash", "fp64_hash", "mem_hash"):
+                    if j.get(k) != ref.get(k):
+                        print("  MISMATCH %s: got %s expected %s (STOCK vs UNDERVOLT!)"
+                              % (k, j.get(k), ref.get(k)))
+                        failed = True
+    results["ok"] = not failed
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        sys.exit("verify: cannot create %s: %s" % (DATA_DIR, e))
+    if save_stock:
+        if failed:
+            print("ERROR: stock reference NOT saved because verification failed")
+            return 2
+        try:
+            write_atomic(STOCK_HASHES, json.dumps(results, indent=2) + "\n")
+        except OSError as e:
+            sys.exit("verify: cannot write %s: %s" % (STOCK_HASHES, e))
+        print("saved stock reference hashes -> %s (%d GPU(s))" % (STOCK_HASHES, len(results["by_uuid"])))
+        return 0
+    if not by_uuid and not ref_corrupt:
+        print("ERROR: no stock reference hashes yet; run 'sudo bee-undervolt verify --save-stock' on stock firmware")
+        failed = True
+    try:
+        write_atomic(DATA_DIR / "last_verify.json", json.dumps(results, indent=2) + "\n")
+    except OSError as e:
+        print("warning: could not write last_verify.json: %s" % e)
     return 0 if not failed else 2
 
 
@@ -343,9 +580,40 @@ def xid_lines_after(start_ts):
     return hits
 
 
+def terminate_procs(procs, kill=False):
+    for _, _, p in procs:
+        if p.poll() is None:
+            try:
+                if kill:
+                    p.kill()
+                else:
+                    p.terminate()
+            except OSError:
+                pass
+
+
+def finish_proc(p, timeout=10):
+    try:
+        out, err = p.communicate(timeout=timeout)
+        return out, err, False
+    except subprocess.TimeoutExpired:
+        try:
+            p.kill()
+        except OSError:
+            pass
+        try:
+            out, err = p.communicate(timeout=5)
+        except Exception:
+            out, err = "", ""
+        return out, err, True
+
+
 def cmd_stress(args):
+    need_root()
     ensure_stress_bin()
-    cfg = require_conf()
+    require_conf()
+    if EMERG_LOCK.exists():
+        sys.exit("emergency lock present (%s); run 'sudo bee-undervolt emergency-clear' first" % EMERG_LOCK)
     gpus = collect_gpus()
     if not gpus:
         sys.exit("no GPUs visible")
@@ -353,7 +621,12 @@ def cmd_stress(args):
         busy = run([SMI, "--query-compute-apps=pid,process_name", "--format=csv,noheader"], timeout=5).stdout.strip()
         if busy:
             sys.exit("GPU compute processes active:\n%s\nStop them first or pass --allow-busy." % busy)
-    secs = max(2, float(args.seconds))
+    secs = float(args.seconds)
+    if not (secs > 0):
+        sys.exit("stress: --seconds must be > 0")
+    secs = max(2.0, secs)
+    if args.mem_mb is not None and args.mem_mb < 0:
+        sys.exit("stress: --mem-mb must be >= 0")
     mem_mb = args.mem_mb or (2048 if args.hard else 512)
     if args.hard:
         n = 6
@@ -361,30 +634,45 @@ def cmd_stress(args):
                   ("mix", secs / n), ("tc", secs / n), ("mem", secs / n)]
     else:
         phases = [("mix", secs)]
-    # deduplicate phases if too short
     if args.hard and secs < 6:
         phases = [("mix", secs / 3.0), ("tc", secs / 3.0), ("mem", secs / 3.0)]
 
-    before_ecc = ecc_state(gpus)
     start_ts = time.time()
     faults = []
     max_temp = max_power = 0.0
     min_sm = 99999.0
     log_lines = []
-    data = load_conf()
-    temp_line = int(data.get("TEMP_SHUTDOWN_C", "79"))
-    log_path = Path("/var/log/bee-undervolt-stress-%s.log" % datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S"))
 
     def log(s):
         print(s, flush=True)
         log_lines.append(s)
 
-    log("stress start: gpus=%d hard=%s total=%.1fs phases=%s mem_mb=%d"
-        % (len(gpus), args.hard, secs, ["%s:%.1fs" % (w, s) for w, s in phases], mem_mb))
+    data = load_conf()
+    temp_line = int(float(data.get("TEMP_SHUTDOWN_C", "79")))
+    log_path = Path("/var/log/bee-undervolt-stress-%s.log"
+                    % datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S"))
+    guard_active = systemd_active("v100-dual-health.service")
+    log("stress start: gpus=%d hard=%s total=%.1fs phases=%s mem_mb=%d guard_active=%s"
+        % (len(gpus), args.hard, secs, ["%s:%.1fs" % (w, s) for w, s in phases], mem_mb, guard_active))
+    if not guard_active:
+        log("WARNING: v100-dual-health.service is not active; ECC/Xid monitoring is manual only")
+
+    guard_baseline = {}
+    if BASELINE.exists():
+        try:
+            guard_baseline = json.loads(BASELINE.read_text())
+        except Exception as e:
+            log("warning: guard baseline %s unreadable (%s); using live ECC snapshot" % (BASELINE, e))
+    before_ecc = merge_ecc_baseline(ecc_state(gpus), gpus, guard_baseline)
+    log("ecc baseline: " + " ".join("GPU%s=%s" % (k, "/".join(v)) for k, v in sorted(before_ecc.items(),
+                                                                                    key=lambda kv: int(kv[0]) if kv[0].isdigit() else 999)))
 
     def check_faults():
         nonlocal max_temp, max_power, min_sm
-        for g in collect_gpus():
+        live = collect_gpus()
+        if not live:
+            faults.append("telemetry failure: nvidia-smi returned no GPUs")
+        for g in live:
             try:
                 max_temp = max(max_temp, float(g["temperature.gpu"]))
                 max_power = max(max_power, float(g["power.draw"]))
@@ -395,6 +683,8 @@ def cmd_stress(args):
             except Exception:
                 pass
         now_ecc = ecc_state(gpus)
+        if live and not now_ecc:
+            faults.append("telemetry failure: ECC counters unavailable")
         for idx, vals in now_ecc.items():
             old = before_ecc.get(idx)
             if not old:
@@ -413,104 +703,205 @@ def cmd_stress(args):
         x = xid_lines_after(start_ts)
         if x:
             faults.append("NVRM Xid: %s" % x[-1][:200])
+        if EMERG_LOCK.exists():
+            faults.append("guard emergency lock appeared during stress")
 
-    for wl, dur in phases:
-        dur = max(1.0, dur)
-        log("phase %s %.1fs" % (wl, dur))
-        procs = []
-        for g in gpus:
-            idx = int(g["index"])
-            cmd = [str(STRESS_BIN), "--device", str(idx), "--mode", "stress", "--workload", wl,
-                   "--seconds", "%.2f" % dur, "--mem-mb", str(mem_mb)]
-            procs.append((idx, cmd, subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)))
-        last_check = 0.0
-        while any(p.poll() is None for _, _, p in procs):
-            time.sleep(0.2)
-            now = time.time()
-            if now - last_check >= 0.5:
-                last_check = now
-                check_faults()
-                if faults:
-                    log("FAULT: " + "; ".join(faults))
-                    for _, _, p in procs:
-                        if p.poll() is None:
-                            p.terminate()
+    active = []
+    interrupted = False
+    try:
+        for wl, dur in phases:
+            dur = max(1.0, dur)
+            log("phase %s %.1fs" % (wl, dur))
+            procs = []
+            for g in gpus:
+                idx = int(g["index"])
+                cmd = [str(STRESS_BIN), "--device", str(idx), "--mode", "stress", "--workload", wl,
+                       "--seconds", "%.2f" % dur, "--mem-mb", str(mem_mb)]
+                try:
+                    procs.append((idx, cmd, subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                                             stderr=subprocess.PIPE, text=True)))
+                except OSError as e:
+                    faults.append("GPU%d failed to start stress: %s" % (idx, e))
+                    terminate_procs(procs)
                     break
-        for idx, cmd, p in procs:
-            out, err = p.communicate(timeout=10)
-            for ln in out.splitlines():
-                if ln.startswith("BEE_STRESS_JSON"):
-                    log("GPU%s %s" % (idx, ln))
-                    try:
-                        j = json.loads(ln[len("BEE_STRESS_JSON "):])
-                        if not j.get("ok", False) or j.get("mem_errors", 0) != 0:
-                            faults.append("GPU%s %s report failure: %s" % (idx, wl, ln))
-                    except Exception:
-                        pass
-            if p.returncode != 0:
-                faults.append("GPU%s stress rc=%s %s" % (idx, p.returncode, (err or out)[-300:]))
-        if faults:
-            break
+            active = procs
+            if faults:
+                break
+            last_check = 0.0
+            while any(p.poll() is None for _, _, p in procs):
+                time.sleep(0.2)
+                now = time.time()
+                if now - last_check >= 0.5:
+                    last_check = now
+                    check_faults()
+                    if faults:
+                        log("FAULT: " + "; ".join(faults))
+                        terminate_procs(procs)
+                        break
+            for idx, cmd, p in procs:
+                out, err, timed_out = finish_proc(p)
+                if timed_out:
+                    faults.append("GPU%d %s stress did not exit after terminate; killed" % (idx, wl))
+                j = None
+                for ln in out.splitlines():
+                    if ln.startswith("BEE_STRESS_JSON"):
+                        log("GPU%s %s" % (idx, ln))
+                        j = parse_verify_line(out)
+                        break
+                if j is None:
+                    faults.append("GPU%d %s missing BEE_STRESS_JSON report" % (idx, wl))
+                elif not j.get("ok", False) or j.get("mem_errors", 0) != 0:
+                    faults.append("GPU%d %s report failure: %s" % (idx, wl, j))
+                if p.returncode != 0 and not (p.returncode < 0 and faults):
+                    faults.append("GPU%d stress rc=%s %s" % (idx, p.returncode, (err or out)[-300:]))
+            active = []
+            if faults:
+                break
+    except KeyboardInterrupt:
+        terminate_procs(active, kill=True)
+        for _, _, p in active:
+            try:
+                p.communicate(timeout=5)
+            except Exception:
+                try:
+                    p.kill()
+                except OSError:
+                    pass
+        interrupted = True
+        log("STRESS INTERRUPTED")
+    except BaseException:
+        terminate_procs(active, kill=True)
+        for _, _, p in active:
+            try:
+                p.communicate(timeout=5)
+            except Exception:
+                pass
+        raise
 
     log("max_temp=%.1fC max_power=%.1fW min_sm=%.0fMHz" % (max_temp, max_power, min_sm))
-    if faults:
+    if interrupted:
+        rc = 130
+    elif faults:
         log("STRESS FAILED: " + "; ".join(faults))
         rc = 2
     else:
         log("STRESS OK (no ECC/Xid/temp/memory errors)")
         rc = 0
+    if not interrupted:
+        try:
+            vrc = cmd_verify(argparse.Namespace(save_stock=False))
+        except SystemExit as e:
+            vrc = e.code if isinstance(e.code, int) and e.code else 2
+        if vrc != 0:
+            log("POST-STRESS VERIFY FAILED")
+            rc = 2
     try:
         log_path.write_text("\n".join(log_lines) + "\n")
-        log("log: %s" % log_path)
-    except OSError:
-        pass
-    # hash check after stress
-    vrc = cmd_verify(argparse.Namespace(save_stock=False))
-    if vrc != 0:
-        log("POST-STRESS VERIFY FAILED")
-        return 2
+        print("log: %s" % log_path, flush=True)
+    except OSError as e:
+        print("warning: could not write log %s: %s" % (log_path, e), flush=True)
     return rc
+
+
+def restart_guard_units():
+    fails = []
+    for u in UNITS_START_AFTER_APPLY:
+        p = run(["systemctl", "start", u], timeout=30)
+        if p.returncode != 0:
+            if u == "nvidia-persistenced.service":
+                print("warning: nvidia-persistenced.service start failed: %s"
+                      % (p.stderr or p.stdout).strip())
+            else:
+                fails.append(u)
+    return fails
 
 
 def cmd_apply(args):
     need_root()
     cfg = require_conf()
+    if EMERG_LOCK.exists() and not getattr(args, "force", False):
+        sys.exit("emergency lock present (%s); inspect logs and run 'sudo bee-undervolt emergency-clear' first (or pass --force)" % EMERG_LOCK)
+    if not INJECT.exists():
+        sys.exit("apply: missing %s" % INJECT)
+    for k, v in sorted(cfg.items()):
+        if k.endswith("_PAYLOAD") and v and not Path(v).is_file():
+            sys.exit("apply: configured payload missing for %s: %s" % (k, v))
+    if not any(k.endswith("_BDF") and v for k, v in cfg.items()):
+        sys.exit("apply: no GPUx_BDF entries in %s" % CONF)
     gpus = collect_gpus()
+    if not gpus:
+        sys.exit("apply: no GPUs visible")
     busy = run([SMI, "--query-compute-apps=pid,process_name", "--format=csv,noheader"], timeout=5).stdout.strip()
     if busy and not args.force:
         sys.exit("GPU compute processes active:\n%s\nStop them or pass --force." % busy)
+    stop_warn = []
     for u in UNITS_STOP_FOR_APPLY:
-        run(["systemctl", "stop", u], timeout=20)
+        p = run(["systemctl", "stop", u], timeout=25)
+        if p.returncode != 0 and systemd_active(u):
+            stop_warn.append(u)
+    if stop_warn:
+        print("warning: could not stop: %s" % ", ".join(stop_warn))
     time.sleep(1)
-    p = run(["bash", str(INJECT)], timeout=90)
+    p = run(["bash", str(INJECT)], timeout=150)
     if p.returncode != 0:
         sys.stderr.write((p.stderr or "") + (p.stdout or ""))
-        sys.exit("payload injection failed (rc=%d); see /var/log/v100-vfe-undervolt.log" % p.returncode)
-    for u in UNITS_START_AFTER_APPLY:
-        run(["systemctl", "start", u], timeout=30)
+        fails = restart_guard_units()
+        sys.exit("payload injection failed (rc=%d); see /var/log/v100-vfe-undervolt.log; guard restart %s"
+                 % (p.returncode, "FAILED (%s)" % ", ".join(fails) if fails else "OK"))
+    fails = restart_guard_units()
     time.sleep(2)
-    print("applied RAM VFE undervolt; guard active=%s" % systemd_active("v100-dual-health.service"))
+    health_active = systemd_active("v100-dual-health.service")
+    protection_active = systemd_active("v100-dual-protection.service")
+    print("applied RAM VFE undervolt; guard active=%s protection active=%s"
+          % (health_active, protection_active))
     p = run(["tail", "-n", "5", "/var/log/v100-vfe-undervolt.log"], timeout=5)
-    print(p.stdout.strip())
+    if p.stdout.strip():
+        print(p.stdout.strip())
+    if fails or not health_active or not protection_active:
+        print("ERROR: guard did not come back cleanly after apply (failed units: %s)"
+              % (", ".join(fails) if fails else "inactive after start"))
+        return 2
+    return 0
 
 
 def cmd_emergency_clear(args):
     need_root()
     cfg = load_conf()
     cap = cfg.get("POWER_CAP_W", "200")
+    failures = []
     for u in ("v100-deadman.timer", "v100-deadman.service", "v100-dual-health.service"):
-        run(["systemctl", "stop", u], timeout=15)
+        p = run(["systemctl", "stop", u], timeout=15)
+        if p.returncode != 0 and systemd_active(u):
+            failures.append("could not stop %s" % u)
     try:
         EMERG_LOCK.unlink()
+        print("removed emergency lock %s" % EMERG_LOCK)
     except FileNotFoundError:
-        pass
-    for g in collect_gpus():
+        print("emergency lock was not present")
+    except OSError as e:
+        sys.exit("emergency-clear: cannot remove %s: %s" % (EMERG_LOCK, e))
+    gpus = collect_gpus()
+    if not gpus:
+        failures.append("no GPUs visible to restore power cap")
+    for g in gpus:
         p = run([SMI, "-i", g["uuid"], "--power-limit=%s" % cap], timeout=8)
         if p.returncode != 0:
-            print("warning: setting power limit on GPU%s failed: %s" % (g["index"], p.stderr.strip()))
+            msg = "GPU%s power limit set failed: %s" % (g["index"], (p.stderr or p.stdout).strip())
+            print("warning: " + msg)
+            failures.append(msg)
     for u in ("v100-dual-health.service", "v100-deadman.timer"):
-        run(["systemctl", "start", u], timeout=20)
+        p = run(["systemctl", "start", u], timeout=25)
+        if p.returncode != 0:
+            failures.append("start %s failed: %s" % (u, (p.stderr or p.stdout).strip()))
+    time.sleep(1)
+    for u in ("v100-dual-health.service", "v100-deadman.timer"):
+        if not systemd_active(u):
+            failures.append("%s not active after restart" % u)
+    if failures:
+        print("emergency-clear completed with errors: " + "; ".join(failures))
+        return 2
     print("emergency lock cleared, power cap restored to %s W, guard restarted" % cap)
+    return 0
 
 
 def cmd_uninstall(args):
@@ -519,13 +910,22 @@ def cmd_uninstall(args):
         print("This disables the undervolt boot service, guard and deadman, and removes modprobe blocks.")
         print("A reboot restores stock firmware. Re-run with --yes to proceed.")
         return 1
-    for u in ("v100-deadman.timer", "v100-deadman.service", "v100-dual-health.service",
-              "v100-dual-protection.service", "v100-vfe-undervolt.service"):
-        run(["systemctl", "disable", "--now", u], timeout=20)
+    units = ("v100-deadman.timer", "v100-deadman.service", "v100-dual-health.service",
+             "v100-dual-protection.service", "v100-vfe-undervolt.service")
+    failed = []
+    for u in units:
+        p = run(["systemctl", "disable", "--now", u], timeout=30)
+        if p.returncode != 0 and systemd_active(u):
+            failed.append("%s (%s)" % (u, (p.stderr or p.stdout).strip()))
     try:
-        Path("/etc/modprobe.d/zz-v100-vfe-undervolt.conf").unlink()
+        MODPROBE_BLOCK.unlink()
     except FileNotFoundError:
         pass
+    except OSError as e:
+        failed.append("remove %s: %s" % (MODPROBE_BLOCK, e))
+    if failed:
+        print("uninstall completed with errors: " + "; ".join(failed))
+        return 2
     print("uninstalled boot injection/guard services. Reboot to restore stock vBIOS/RAM state.")
     return 0
 

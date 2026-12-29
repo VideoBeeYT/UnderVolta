@@ -17,9 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <ctime>
 #include <string>
-#include <thread>
 #include <vector>
 
 #define CK(x) do { cudaError_t _e = (x); if (_e != cudaSuccess) { \
@@ -44,12 +42,12 @@ static __device__ __forceinline__ uint4 make_pat(unsigned long long idx, uint32_
 }
 
 // ---------------------------------------------------------------------------
-// Tensor Core + FP32 FFMA + FP64 + integer ALU stress.
-// Deterministic for verify when iters is fixed; stress mode runs until stop flag.
+// Tensor Core + FP32 FFMA + FP64 + integer ALU mix.
+// Deterministic for verify when iters is fixed; stress mode launches finite
+// chunks repeatedly from the host loop.
 // ---------------------------------------------------------------------------
 __global__ void __launch_bounds__(256) k_tc_ffma_alu_fp64(
-    float* __restrict__ out, double* __restrict__ out64, int iters,
-    const volatile int* __restrict__ stop) {
+    float* __restrict__ out, double* __restrict__ out64, int iters) {
   const int tid = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
   uint32_t a0 = 0x3c003c00u ^ ((tid & 7) << 16);
   uint32_t a1 = 0x38003800u ^ ((tid & 15) << 12);
@@ -64,7 +62,6 @@ __global__ void __launch_bounds__(256) k_tc_ffma_alu_fp64(
   const int lim = iters > 0 ? iters : 0x7fffffff;
   int done = 0;
   for (int i = 0; i < lim; ++i) {
-    if ((i & 1023) == 0 && stop && *stop) break;
     asm volatile(
         "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
         "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};\n"
@@ -90,7 +87,52 @@ __global__ void __launch_bounds__(256) k_tc_ffma_alu_fp64(
 }
 
 // ---------------------------------------------------------------------------
+// Stress-only extra voltage-droop kernel: dense DFMA (FP64) + FFMA + integer +
+// Tensor Core mix. Never called by verify, so verify hashes stay unchanged.
+// ---------------------------------------------------------------------------
+__global__ void __launch_bounds__(256) k_extra_droop(
+    float* __restrict__ out, int iters) {
+  const int tid = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+  uint32_t a0 = 0x3c003c00u ^ ((tid & 3) << 16);
+  uint32_t a1 = 0x38003800u;
+  uint32_t b0 = 0x3c003c00u ^ ((tid & 7) << 20);
+  uint32_t b1 = 0x34003400u;
+  float c0 = 0.f, c1 = 0.f, c2 = 0.f, c3 = 0.f, c4 = 0.f, c5 = 0.f, c6 = 0.f, c7 = 0.f;
+  double e0 = 1.0 + (double)(tid & 31) * 1e-7;
+  double e1 = e0 + 0.25, e2 = e0 + 0.5, e3 = e0 + 0.75;
+  double e4 = e0 + 1.0, e5 = e0 + 1.25, e6 = e0 + 1.5, e7 = e0 + 1.75;
+  uint32_t i0 = static_cast<uint32_t>(tid) * 2246822519u, i1 = i0 ^ 0x5bd1e995u;
+  const int lim = iters > 0 ? iters : 0x7fffffff;
+  for (int i = 0; i < lim; ++i) {
+    asm volatile(
+        "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};\n"
+        : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3), "+f"(c4), "+f"(c5), "+f"(c6), "+f"(c7)
+        : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
+    e0 = fma(e0, 0.9999999, 1.0e-12); e1 = fma(e1, 0.9999998, 2.0e-12);
+    e2 = fma(e2, 0.9999997, 3.0e-12); e3 = fma(e3, 0.9999996, 4.0e-12);
+    e4 = fma(e4, 0.9999995, 5.0e-12); e5 = fma(e5, 0.9999994, 6.0e-12);
+    e6 = fma(e6, 0.9999993, 7.0e-12); e7 = fma(e7, 0.9999992, 8.0e-12);
+    e0 = e0 * e1 + e2 * 1.0e-6;
+    e3 = e3 * e4 + e5 * 1.0e-6;
+    e6 = e6 * e7 + e0 * 1.0e-6;
+    float g0 = static_cast<float>(e0) + c0;
+    c0 = fmaf(g0, 0.999999f, c1);
+    i0 = (i0 ^ (i1 >> 5)) * 1103515245u + 12345u;
+    i1 = (i1 + i0) ^ (i0 >> 11);
+    a0 ^= (i0 & 1u) << 13;
+    b1 ^= (i1 & 1u) << 17;
+  }
+  double s = (e0 + e1 * 1.5) + (e2 * 2.25 + e3 * 3.125);
+  s += (e4 + e5 * 1.75) + (e6 * 2.5 + e7 * 3.75);
+  float r = (c0 + c1 * 3.f) + (c2 * 7.f + c3 * 11.f) + (c4 * 13.f + c5 * 17.f);
+  r += static_cast<float>(s) + static_cast<float>(i0 & 0xffffu) * 1e-4f;
+  if (out) out[tid] = r;
+}
+
+// ---------------------------------------------------------------------------
 // HBM pattern fill + verify integrity kernels (full buffer, uint4 accesses).
+// k_mem_check is kept bit-for-bit identical to the original verify path.
 // ---------------------------------------------------------------------------
 __global__ void __launch_bounds__(256) k_mem_fill(uint4* __restrict__ buf, size_t n4,
                                                    uint32_t pass, uint32_t seed) {
@@ -118,6 +160,45 @@ __global__ void __launch_bounds__(256) k_mem_check(const uint4* __restrict__ buf
   if (out) out[static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x] = h;
 }
 
+// Reversed-address-order integrity check (address-inversion pattern test).
+__global__ void __launch_bounds__(256) k_mem_check_rev(const uint4* __restrict__ buf, size_t n4,
+                                                        uint32_t pass, uint32_t seed,
+                                                        unsigned long long* __restrict__ errs) {
+  const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+  for (size_t k = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; k < n4; k += stride) {
+    const size_t i = n4 - 1 - k;
+    const uint4 got = buf[i];
+    const uint4 want = make_pat(static_cast<unsigned long long>(i), pass, seed);
+    if (got.x != want.x || got.y != want.y || got.z != want.z || got.w != want.w) {
+      if (errs) atomicAdd(errs, 1ULL);
+    }
+  }
+}
+
+// Bitwise-complement pattern fill/check (independent pattern family from make_pat).
+__global__ void __launch_bounds__(256) k_mem_fill_inv(uint4* __restrict__ buf, size_t n4,
+                                                       uint32_t seed) {
+  const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+  for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n4; i += stride) {
+    uint4 v = make_pat(static_cast<unsigned long long>(i), 0u, seed);
+    v.x = ~v.x; v.y = ~v.y; v.z = ~v.z; v.w = ~v.w;
+    buf[i] = v;
+  }
+}
+
+__global__ void __launch_bounds__(256) k_mem_check_inv(const uint4* __restrict__ buf, size_t n4,
+                                                        uint32_t seed, unsigned long long* __restrict__ errs) {
+  const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+  for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n4; i += stride) {
+    uint4 want = make_pat(static_cast<unsigned long long>(i), 0u, seed);
+    want.x = ~want.x; want.y = ~want.y; want.z = ~want.z; want.w = ~want.w;
+    const uint4 got = buf[i];
+    if (got.x != want.x || got.y != want.y || got.z != want.z || got.w != want.w) {
+      if (errs) atomicAdd(errs, 1ULL);
+    }
+  }
+}
+
 static unsigned long long hash_floats(const std::vector<float>& v) {
   unsigned long long h = 0x9e3779b97f4a7c15ULL;
   for (float f : v) {
@@ -140,6 +221,13 @@ static unsigned long long hash_doubles(const std::vector<double>& v) {
   return h;
 }
 
+static int usage_error(const char* msg) {
+  std::fprintf(stderr, "bee_gpu_stress: %s\n"
+      "usage: bee_gpu_stress --device N [--mode verify|stress] [--workload mix|tc|mem] "
+      "[--seconds S] [--mem-mb M] [--iters N]\n", msg);
+  return 1;
+}
+
 int main(int argc, char** argv) {
   int dev = 0;
   std::string mode = "stress", workload = "mix";
@@ -159,17 +247,32 @@ int main(int argc, char** argv) {
       std::printf("usage: bee_gpu_stress --device N [--mode verify|stress] [--workload mix|tc|mem] "
                   "[--seconds S] [--mem-mb M] [--iters N]\n");
       return 0;
+    } else {
+      return usage_error(("unknown option: " + a).c_str());
     }
   }
+  if (mode != "verify" && mode != "stress") return usage_error("--mode must be verify or stress");
+  if (workload != "mix" && workload != "tc" && workload != "mem")
+    return usage_error("--workload must be mix, tc, or mem");
+  if (mode == "verify" && verify_iters < 1) return usage_error("--iters must be >= 1 for verify");
+  if (mode == "stress" && (!std::isfinite(seconds) || seconds < 0.0))
+    return usage_error("--seconds must be finite and >= 0");
+  if (dev < 0) return usage_error("--device must be >= 0");
+  if (mem_mb < 1) mem_mb = 1;
+
+  int dev_count = 0;
+  CK(cudaGetDeviceCount(&dev_count));
+  if (dev >= dev_count) return usage_error("--device out of range for visible CUDA devices");
   CK(cudaSetDevice(dev));
   cudaDeviceProp prop{};
   CK(cudaGetDeviceProperties(&prop, dev));
   char bdf[32] = {0};
-  cudaDeviceGetPCIBusId(bdf, sizeof(bdf), dev);
+  if (cudaDeviceGetPCIBusId(bdf, sizeof(bdf), dev) != cudaSuccess)
+    std::snprintf(bdf, sizeof(bdf), "unknown");
 
   size_t free_b = 0, total_b = 0;
   CK(cudaMemGetInfo(&free_b, &total_b));
-  const size_t max_bytes = (free_b > (256ULL << 20)) ? (free_b / 2) : (64ULL << 20);
+  size_t max_bytes = (free_b > (64ULL << 20)) ? (free_b / 2) : (free_b / 4);
   size_t mem_bytes = static_cast<size_t>(mem_mb) << 20;
   if (mem_bytes > max_bytes) mem_bytes = max_bytes & ~size_t(15);
   if (mem_bytes < (16ULL << 20)) mem_bytes = 16ULL << 20;
@@ -181,28 +284,28 @@ int main(int argc, char** argv) {
 
   float* d_tc = nullptr; double* d_dc = nullptr;
   uint4* d_buf = nullptr; unsigned long long* d_mh = nullptr; unsigned long long* d_err = nullptr;
-  int* h_stop = nullptr; int* d_stop = nullptr;
   CK(cudaMalloc(&d_tc, n_tc * sizeof(float)));
   CK(cudaMalloc(&d_dc, n_tc * sizeof(double)));
   CK(cudaMalloc(&d_buf, mem_bytes));
   CK(cudaMalloc(&d_mh, n_mem_out * sizeof(unsigned long long)));
   CK(cudaMalloc(&d_err, sizeof(unsigned long long)));
-  CK(cudaHostAlloc(&h_stop, sizeof(int), cudaHostAllocMapped));
-  CK(cudaHostGetDevicePointer(&d_stop, h_stop, 0));
-  *h_stop = 0;
+  CK(cudaMemset(d_err, 0, sizeof(unsigned long long)));
 
   if (mode == "verify") {
     CK(cudaMemset(d_tc, 0, n_tc * sizeof(float)));
     CK(cudaMemset(d_dc, 0, n_tc * sizeof(double)));
-    k_tc_ffma_alu_fp64<<<tc_blocks, tc_threads>>>(d_tc, d_dc, verify_iters, nullptr);
+    k_tc_ffma_alu_fp64<<<tc_blocks, tc_threads>>>(d_tc, d_dc, verify_iters);
     CK(cudaGetLastError());
     CK(cudaDeviceSynchronize());
     std::vector<float> h_tc(n_tc);
     std::vector<double> h_dc(n_tc);
     CK(cudaMemcpy(h_tc.data(), d_tc, n_tc * sizeof(float), cudaMemcpyDeviceToHost));
     CK(cudaMemcpy(h_dc.data(), d_dc, n_tc * sizeof(double), cudaMemcpyDeviceToHost));
+    const unsigned long long tc_hash = hash_floats(h_tc);
+    const unsigned long long fp64_hash = hash_doubles(h_dc);
     unsigned long long mem_hash = 0, mem_err = 0;
-    for (uint32_t pass = 0; pass < 2; ++pass) {
+    // Original two-pass hash path: MUST stay identical so saved stock hashes remain valid.
+    for (uint32_t pass = 0; pass < 2 && mem_err == 0; ++pass) {
       k_mem_fill<<<mem_blocks, mem_threads>>>(d_buf, n4, pass, 0x51f15e5u);
       CK(cudaGetLastError());
       CK(cudaMemset(d_err, 0, sizeof(unsigned long long)));
@@ -213,14 +316,38 @@ int main(int argc, char** argv) {
       CK(cudaMemcpy(h_mh.data(), d_mh, n_mem_out * sizeof(unsigned long long), cudaMemcpyDeviceToHost));
       CK(cudaMemcpy(&mem_err, d_err, sizeof(unsigned long long), cudaMemcpyDeviceToHost));
       if (pass == 1) mem_hash = hash_u64(h_mh);
-      if (mem_err != 0) {
-        std::printf("BEE_STRESS_JSON {\"device\":%d,\"bdf\":\"%s\",\"mode\":\"verify\",\"ok\":false,"
-                    "\"mem_errors\":%llu}\n", dev, bdf, mem_err);
-        return 2;
-      }
     }
-    const unsigned long long tc_hash = hash_floats(h_tc);
-    const unsigned long long fp64_hash = hash_doubles(h_dc);
+    // Extra integrity passes (reversed traversal, different seeds, inverted pattern).
+    // They only affect ok/mem_errors, never tc_hash/fp64_hash/mem_hash.
+    const uint32_t extra_seeds[3] = {0x9e3779b9u, 0x85ebca6bu, 0xc2b2ae35u};
+    for (uint32_t k = 0; k < 3 && mem_err == 0; ++k) {
+      const uint32_t pass = 2u + k;
+      const uint32_t seed = 0x51f15e5u ^ extra_seeds[k];
+      k_mem_fill<<<mem_blocks, mem_threads>>>(d_buf, n4, pass, seed);
+      CK(cudaGetLastError());
+      CK(cudaMemset(d_err, 0, sizeof(unsigned long long)));
+      if (k == 1) k_mem_check_rev<<<mem_blocks, mem_threads>>>(d_buf, n4, pass, seed, d_err);
+      else k_mem_check<<<mem_blocks, mem_threads>>>(d_buf, n4, pass, seed, nullptr, d_err);
+      CK(cudaGetLastError());
+      CK(cudaDeviceSynchronize());
+      CK(cudaMemcpy(&mem_err, d_err, sizeof(unsigned long long), cudaMemcpyDeviceToHost));
+    }
+    if (mem_err == 0) {
+      k_mem_fill_inv<<<mem_blocks, mem_threads>>>(d_buf, n4, 0x5eed1234u);
+      CK(cudaGetLastError());
+      CK(cudaMemset(d_err, 0, sizeof(unsigned long long)));
+      k_mem_check_inv<<<mem_blocks, mem_threads>>>(d_buf, n4, 0x5eed1234u, d_err);
+      CK(cudaGetLastError());
+      CK(cudaDeviceSynchronize());
+      CK(cudaMemcpy(&mem_err, d_err, sizeof(unsigned long long), cudaMemcpyDeviceToHost));
+    }
+    if (mem_err != 0) {
+      std::printf("BEE_STRESS_JSON {\"device\":%d,\"bdf\":\"%s\",\"mode\":\"verify\",\"ok\":false,"
+                  "\"tc_hash\":\"%016llx\",\"fp64_hash\":\"%016llx\",\"mem_hash\":\"%016llx\","
+                  "\"mem_errors\":%llu,\"mem_mb\":%zu}\n",
+                  dev, bdf, tc_hash, fp64_hash, mem_hash, mem_err, mem_bytes >> 20);
+      return 2;
+    }
     std::printf("BEE_STRESS_JSON {\"device\":%d,\"bdf\":\"%s\",\"mode\":\"verify\",\"ok\":true,"
                 "\"tc_hash\":\"%016llx\",\"fp64_hash\":\"%016llx\",\"mem_hash\":\"%016llx\","
                 "\"mem_errors\":0,\"mem_mb\":%zu}\n",
@@ -229,28 +356,42 @@ int main(int argc, char** argv) {
   }
 
   // ---- timed stress ----
-  cudaStream_t st_tc = nullptr, st_mem = nullptr;
+  cudaStream_t st_tc = nullptr, st_extra = nullptr, st_mem = nullptr;
   CK(cudaStreamCreateWithFlags(&st_tc, cudaStreamNonBlocking));
+  CK(cudaStreamCreateWithFlags(&st_extra, cudaStreamNonBlocking));
   CK(cudaStreamCreateWithFlags(&st_mem, cudaStreamNonBlocking));
   const bool run_tc = (workload == "mix" || workload == "tc");
   const bool run_mem = (workload == "mix" || workload == "mem");
   const auto t0 = std::chrono::steady_clock::now();
   const auto t_end = t0 + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                               std::chrono::duration<double>(seconds));
-  unsigned long long passes = 0, total_err = 0, rounds = 0;
+  unsigned long long passes = 0, total_err = 0;
   while (std::chrono::steady_clock::now() < t_end) {
     if (run_tc) {
       // Finite TC/FFMA/FP64/ALU chunks (no persistent kernel) so streams never starve.
       const int it = (workload == "mix") ? 8192 : 32768;
-      k_tc_ffma_alu_fp64<<<tc_blocks, tc_threads, 0, st_tc>>>(nullptr, nullptr, it, nullptr);
+      k_tc_ffma_alu_fp64<<<tc_blocks, tc_threads, 0, st_tc>>>(nullptr, nullptr, it);
+      CK(cudaGetLastError());
+      const int it2 = (workload == "mix") ? 4096 : 16384;
+      k_extra_droop<<<tc_blocks, tc_threads, 0, st_extra>>>(nullptr, it2);
+      CK(cudaGetLastError());
     }
     if (run_mem) {
       const uint32_t pass = static_cast<uint32_t>(passes & 0x7fffffffu);
-      k_mem_fill<<<mem_blocks, mem_threads, 0, st_mem>>>(d_buf, n4, pass, 0x51f15e5u);
+      const uint32_t seed = 0x51f15e5u ^ (pass * 0x9e3779b9u);
+      k_mem_fill<<<mem_blocks, mem_threads, 0, st_mem>>>(d_buf, n4, pass, seed);
+      CK(cudaGetLastError());
       CK(cudaMemsetAsync(d_err, 0, sizeof(unsigned long long), st_mem));
-      k_mem_check<<<mem_blocks, mem_threads, 0, st_mem>>>(d_buf, n4, pass, 0x51f15e5u, nullptr, d_err);
+      if ((pass & 1u) != 0)
+        k_mem_check_rev<<<mem_blocks, mem_threads, 0, st_mem>>>(d_buf, n4, pass, seed, d_err);
+      else
+        k_mem_check<<<mem_blocks, mem_threads, 0, st_mem>>>(d_buf, n4, pass, seed, nullptr, d_err);
+      CK(cudaGetLastError());
     }
-    if (run_tc) CK(cudaStreamSynchronize(st_tc));
+    if (run_tc) {
+      CK(cudaStreamSynchronize(st_tc));
+      CK(cudaStreamSynchronize(st_extra));
+    }
     if (run_mem) {
       CK(cudaStreamSynchronize(st_mem));
       unsigned long long e = 0;
@@ -259,18 +400,12 @@ int main(int argc, char** argv) {
       ++passes;
       if (total_err != 0) break;
     }
-    ++rounds;
-    if (cudaGetLastError() != cudaSuccess) {
-      std::fprintf(stderr, "CUDAERR in stress loop\n");
-      return 1;
-    }
   }
   double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-  (void)rounds;
   std::printf("BEE_STRESS_JSON {\"device\":%d,\"bdf\":\"%s\",\"mode\":\"stress\",\"workload\":\"%s\","
               "\"ok\":%s,\"seconds\":%.2f,\"mem_passes\":%llu,\"mem_errors\":%llu}\n",
               dev, bdf, workload.c_str(), (total_err == 0) ? "true" : "false", elapsed, passes, total_err);
-  cudaStreamDestroy(st_tc); cudaStreamDestroy(st_mem);
-  cudaFreeHost(h_stop); cudaFree(d_tc); cudaFree(d_dc); cudaFree(d_buf); cudaFree(d_mh); cudaFree(d_err);
+  cudaStreamDestroy(st_tc); cudaStreamDestroy(st_extra); cudaStreamDestroy(st_mem);
+  cudaFree(d_tc); cudaFree(d_dc); cudaFree(d_buf); cudaFree(d_mh); cudaFree(d_err);
   return total_err == 0 ? 0 : 2;
 }

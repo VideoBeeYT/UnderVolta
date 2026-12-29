@@ -216,7 +216,7 @@ for i, (lab, desc, col) in enumerate(bottoms):
     text(x, by + 18, lab, F_TINY, col)
     text(x, by + 42, desc, F_BODY, TEXT)
 
-text(60, 954, "github.com/VideoBeeYT/UnderVolta", F_SMALL, MUTED)
+text(60, 954, "github.com/VideoBeeYT/UnderVolta  |  Part of the upcoming BeeFast ecosystem", F_SMALL, MUTED)
 text(W - 60, 954, "RAM-only  |  No SPI flash writes  |  Reboot restores stock", F_SMALL, MUTED, anchor="ra")
 
 out = Path(__file__).resolve().parent.parent / "assets" / "undervolta.png"

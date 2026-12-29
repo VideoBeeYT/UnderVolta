@@ -1,7 +1,8 @@
 [Unit]
 Description=V100 guard heartbeat deadman check
 After=v100-dual-health.service
+
 [Service]
 Type=oneshot
 ExecStart=/usr/local/libexec/v100-deadman.py
-TimeoutStartSec=25
+TimeoutStartSec=45

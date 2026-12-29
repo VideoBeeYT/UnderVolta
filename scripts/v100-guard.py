@@ -1,22 +1,25 @@
 #!/usr/bin/env python3
-"""Fail-safe dual Tesla V100-PCIE-16GB guard (stock clocks, 200 W cap).
+"""Fail-safe Tesla V100 guard (1-4 GPUs, stock clocks, configured power cap).
 
-- 200 W power cap, ECC + persistence enforced, all Fintek fans held at 85%.
-- Monitors EACH V100 independently every 2 s: temperature, power, clocks,
-  ECC volatile+aggregate counters, retired pages, and kernel Xid events.
+- Configured power cap (default 200 W), ECC + persistence enforced, motherboard
+  fan controller (Fintek f71882fg) held at the configured duty if present.
+- Monitors EACH detected V100 independently every 2 s: temperature, power,
+  clocks, ECC volatile+aggregate counters, retired pages, and kernel Xid
+  events. GPUs, fans and limits are auto-detected/loaded from undervolt.conf.
 - Any NEW ECC error (corrected or uncorrected), any new retired page/blacklist,
   ECC mode fault, any NVRM Xid, telemetry failure, or GPU temperature >= 79 C
   triggers an immediate emergency response: a 100 ms fast ECC watcher latches
   and kills all GPU compute workloads immediately, lowers the power cap, writes
   a full snapshot, and leaves the host up (no automatic poweroff).
-- The guard runs with the boot-injected per-GPU VFE +300 undervolt (RAM only,
-  stock clocks): 200 W cap, ECC + persistence enforced, all Fintek fans at 85%.
+- Works with or without the boot-injected per-GPU VFE undervolt (RAM only,
+  stock clocks); does not depend on a specific offset, UUID or fan path.
 """
 import csv
 import ctypes
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -30,17 +33,31 @@ GPUS = {}
 CONF_PATH = Path(os.environ.get("BEE_UNDERVOLT_CONF", "/etc/v100/undervolt.conf"))
 
 
-def _load_conf():
+def _conf_value(raw):
+    """Parse one config value: strip quotes and shell-style inline comments."""
+    v = raw.strip()
+    if v[:1] in ("'", '"'):
+        q = v[0]
+        end = v.find(q, 1)
+        if end != -1:
+            return v[1:end]
+        return v.strip(q)
+    # Unquoted: in shell a comment starts at '#' after whitespace.
+    return re.split(r"\s+#", v, maxsplit=1)[0].strip()
+
+
+def _load_conf(path=None):
     cfg = {}
     try:
-        for raw in CONF_PATH.read_text().splitlines():
-            line = raw.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            k, v = line.split("=", 1)
-            cfg[k.strip()] = v.strip().strip('"').strip("'")
+        text = Path(path or CONF_PATH).read_text(errors="replace")
     except OSError:
-        pass
+        return cfg
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        cfg[k.strip()] = _conf_value(v)
     return cfg
 
 
@@ -61,13 +78,27 @@ def _cfg_bool(key, default=True):
     return v.strip().lower() not in ("0", "false", "no", "off", "")
 
 
-SMI = _CFG.get("NVIDIA_SMI", "/usr/bin/nvidia-smi")
+def _bin(name, fallback=None):
+    return shutil.which(name) or fallback or ("/usr/bin/" + name)
 
 
-def _find_fan_path():
-    val = _CFG.get("FAN_PATH", "auto")
-    if val and val != "auto":
+SMI = _CFG.get("NVIDIA_SMI") or _bin("nvidia-smi", "/usr/bin/nvidia-smi")
+JOURNALCTL = _bin("journalctl")
+SYSTEMCTL = _bin("systemctl")
+PKILL = _bin("pkill")
+PS_BIN = _bin("ps", "/usr/bin/ps")
+
+FAN_SKIP_VALUES = ("none", "skip", "off", "disabled", "no", "false", "0")
+
+
+def _find_fan_path(cfg=None):
+    cfg = _CFG if cfg is None else cfg
+    val = str(cfg.get("FAN_PATH", "auto") or "auto").strip()
+    if val.lower() in FAN_SKIP_VALUES:
+        return Path("/nonexistent-fan")
+    if val.lower() != "auto":
         return Path(val)
+    # Fintek f71882fg platform device (pwm1 hwmon attribute).
     for cand in sorted(Path("/sys/devices/platform").glob("f71882fg.*")):
         if (cand / "pwm1").exists():
             return cand
@@ -81,7 +112,7 @@ BASELINE = STATE_DIR / "baseline.json"
 READY = STATE_DIR / "ready"
 EMERG_LOCK = STATE_DIR / "emergency.lock"
 LOG = Path(os.environ.get("V100_GUARD_LOG", "/var/log/v100-guard.log"))
-EMERG_DIR = Path("/var/log")
+EMERG_DIR = Path(os.environ.get("V100_GUARD_EMERG_DIR", "/var/log"))
 EMERG_LATEST = EMERG_DIR / "v100-emergency-latest.log"
 
 POWER_MAX = _cfg_int("POWER_CAP_W", 200)
@@ -115,10 +146,6 @@ ECC_WATCH_FIELDS = (
     "ecc.mode.current,ecc.mode.pending"
 )
 stop_event = threading.Event()
-try:
-    detect_gpus()
-except Exception:
-    pass
 
 
 def uptime_s():
@@ -154,7 +181,7 @@ def notify(payload):
 def run(args, timeout=3.0):
     try:
         proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, text=True)
+                                stderr=subprocess.PIPE, text=True, errors="replace")
     except Exception as err:
         return SimpleNamespace(returncode=127, stdout="", stderr=str(err))
     try:
@@ -173,11 +200,19 @@ def run(args, timeout=3.0):
                                stderr=((err or "") + " [timeout %.1fs]" % timeout).strip())
 
 
+def _fan_channels():
+    return max(1, min(16, _cfg_int("FAN_CHANNELS", 3)))
+
+
 def fan_set(duty, tag):
     if not FAN.exists():
         return
+    try:
+        duty = max(0, min(255, int(duty)))
+    except Exception:
+        duty = 217
     changed = False
-    for i in range(1, _cfg_int("FAN_CHANNELS", 3) + 1):
+    for i in range(1, _fan_channels() + 1):
         pwm = FAN / ("pwm%d" % i)
         en = FAN / ("pwm%d_enable" % i)
         try:
@@ -193,19 +228,20 @@ def fan_set(duty, tag):
         log("fan: re-asserted %s duty on all channels" % tag)
 
 
-FAN_DUTY = _cfg_int("FAN_PWM", 217)  # 217 = 85% of 255
+FAN_DUTY = max(0, min(255, _cfg_int("FAN_PWM", 217)))  # 217 = 85% of 255
+
 
 def fan_full():
-    fan_set(FAN_DUTY, "85%")
+    fan_set(FAN_DUTY, "configured %d/255" % FAN_DUTY)
 
 
 def fan_normal():
-    fan_set(FAN_DUTY, "85%")
+    fan_set(FAN_DUTY, "configured %d/255" % FAN_DUTY)
 
 
 def fan_report():
     out = []
-    for i in (1, 2, 3):
+    for i in range(1, _fan_channels() + 1):
         try:
             out.append("fan%d=%s rpm (pwm=%s en=%s)" % (
                 i, (FAN / ("fan%d_input" % i)).read_text().strip(),
@@ -246,6 +282,16 @@ def configured_power(uuid):
         return None
 
 
+def _norm_bdf(bdf):
+    """Normalize a PCI BDF to Linux /proc form (4-hex-digit domain)."""
+    b = (bdf or "").strip().lower()
+    m = re.match(r"^(?:([0-9a-f]+):)?([0-9a-f]+):([0-9a-f]+)\.([0-9a-f]+)$", b)
+    if not m:
+        return b
+    dom = (int(m.group(1), 16) & 0xffff) if m.group(1) else 0
+    return "%04x:%02x:%02x.%x" % (dom, int(m.group(2), 16), int(m.group(3), 16), int(m.group(4), 16))
+
+
 def detect_gpus():
     proc = run([SMI, "--query-gpu=index,name,uuid,pci.bus_id", "--format=csv,noheader"], timeout=5.0)
     if proc.returncode != 0:
@@ -256,21 +302,18 @@ def detect_gpus():
         if len(parts) < 4:
             continue
         idx, name, uuid, bdf = parts[:4]
-        try:
-            bp = bdf.lower().split(":")
-            if len(bp) == 3:
-                bdf = "%04x:%s:%s" % (int(bp[0], 16) & 0xffff, bp[1].zfill(2), bp[2].zfill(2))
-        except Exception:
-            pass
+        bdf = _norm_bdf(bdf)
         if GPU_NAME_MATCH and GPU_NAME_MATCH.lower() not in name.lower():
             continue
-        found[uuid] = "V100-%s (%s)" % (idx, bdf)
+        if not uuid:
+            continue
+        found[uuid] = "GPU%s %s (%s)" % (idx, name, bdf)
         seen[uuid] = name
     if not found:
-        raise RuntimeError("no GPU matching %r found" % GPU_NAME_MATCH)
+        raise RuntimeError("no GPU matching %r found (check GPU_NAME_MATCH)" % GPU_NAME_MATCH)
     want = _cfg_int("GPU_COUNT", 0)
     if want and len(found) != want:
-        raise RuntimeError("expected %d GPU(s), found %d" % (want, len(found)))
+        raise RuntimeError("expected %d GPU(s), found %d matching %r" % (want, len(found), GPU_NAME_MATCH))
     GPUS.clear()
     GPUS.update(found)
     return seen
@@ -282,7 +325,7 @@ def verify_gpu_set():
 
 def xid_lines(after_ts=0.0):
     # Only Xid entries logged after the current baseline was configured count as new faults.
-    proc = run(["/usr/bin/journalctl", "-k", "-b", "--no-pager", "-q", "-o", "short-unix"], timeout=4.0)
+    proc = run([JOURNALCTL, "-k", "-b", "--no-pager", "-q", "-o", "short-unix"], timeout=4.0)
     out = []
     for ln in proc.stdout.splitlines():
         if not XID_RE.search(ln):
@@ -350,7 +393,7 @@ def capture_snapshot(reason):
     sec("GPU CSV SNAPSHOT", "rc=%s\n%s\n%s" % (p.returncode, p.stdout, p.stderr))
     p = run([SMI, "--query-compute-apps=pid,process_name,used_memory", "--format=csv,noheader"], timeout=2.0)
     sec("GPU COMPUTE APPS", "rc=%s\n%s\n%s" % (p.returncode, p.stdout, p.stderr))
-    p = run(["/usr/bin/journalctl", "-k", "-b", "--no-pager", "-n", "160", "-o", "short-iso"], timeout=2.0)
+    p = run([JOURNALCTL, "-k", "-b", "--no-pager", "-n", "160", "-o", "short-iso"], timeout=2.0)
     sec("KERNEL JOURNAL (last 160 lines)", "rc=%s\n%s\n%s" % (p.returncode, p.stdout, p.stderr))
     fans = []
     for name in sorted([x.name for x in FAN.glob("*")] if FAN.exists() else []):
@@ -373,7 +416,7 @@ def capture_snapshot(reason):
                 pass
     sec("HWMON TEMPS", "\n".join(cpu))
     sec("PROC LOAD / UPTIME / MEMINFO", _read("/proc/loadavg", 500) + _read("/proc/uptime", 100) + "\n" + "\n".join(_read("/proc/meminfo", 5000).splitlines()[:12]))
-    p = run(["/usr/bin/ps", "-eo", "pid,ppid,pcpu,pmem,etime,args", "--sort=-pcpu"], timeout=1.5)
+    p = run([PS_BIN, "-eo", "pid,ppid,pcpu,pmem,etime,args", "--sort=-pcpu"], timeout=1.5)
     sec("PROCESSES (top 45)", "\n".join(p.stdout.splitlines()[:45]))
     try:
         tail = LOG.read_text(errors="replace").splitlines()[-120:]
@@ -406,9 +449,9 @@ def gpu_compute_pids():
 def stop_gpu_workloads():
     """Kill every GPU compute workload/unit immediately (called on first fault)."""
     for unit in STOP_UNITS:
-        run(["/usr/bin/systemctl", "stop", unit], timeout=4.0)
+        run([SYSTEMCTL, "stop", unit], timeout=4.0)
     for pat in ("llama-server", "vx serve", "multi_gpu_server.py", "neo_server.py"):
-        run(["/usr/bin/pkill", "-TERM", "-f", pat], timeout=2.0)
+        run([PKILL, "-TERM", "-f", pat], timeout=2.0)
     me = os.getpid()
     for sig in (signal.SIGTERM, signal.SIGKILL):
         pids = [p for p in gpu_compute_pids() if p != me]
@@ -423,7 +466,7 @@ def stop_gpu_workloads():
             time.sleep(0.4)
     # Defence in depth: also kill any remaining known service patterns.
     for pat in ("llama-server", "vx serve", "multi_gpu_server.py", "neo_server.py"):
-        run(["/usr/bin/pkill", "-KILL", "-f", pat], timeout=1.5)
+        run([PKILL, "-KILL", "-f", pat], timeout=1.5)
 
 
 def emergency_shutdown(reason):
@@ -447,12 +490,21 @@ def emergency_shutdown(reason):
         log("GPU workloads halted")
     except Exception as err:
         log("stop_gpu_workloads error: %s" % err)
-    # 2) Make a spontaneous restart harmless: lowest power cap and full fans.
+    # 2) Make a spontaneous restart harmless: lowest power cap and configured fans.
+    if not GPUS:
+        # e.g. invoked through --emergency by the deadman: detect GPUs now.
+        try:
+            detect_gpus()
+        except Exception as err:
+            log("emergency: GPU detect failed (power caps not lowered): %s" % err)
     for uuid in GPUS:
         try:
-            run([SMI, "-i", uuid, "--power-limit=%d" % POWER_SAFE], timeout=2.0)
-        except Exception:
-            pass
+            p = run([SMI, "-i", uuid, "--power-limit=%d" % POWER_SAFE], timeout=2.0)
+            if p.returncode != 0:
+                log("emergency: power limit %d W failed on %s: %s"
+                    % (POWER_SAFE, uuid, (p.stderr or p.stdout).strip()[:120]))
+        except Exception as err:
+            log("emergency: power limit error on %s: %s" % (uuid, err))
     try:
         fan_full()
     except Exception:
@@ -477,7 +529,8 @@ def ecc_watch_loop(baseline):
     while not stop_event.is_set() and not EMERG_LOCK.exists():
         proc = None
         try:
-            proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                                    errors="replace")
             for line in proc.stdout:
                 if stop_event.is_set() or EMERG_LOCK.exists():
                     break
@@ -489,7 +542,8 @@ def ecc_watch_loop(baseline):
                     if uuid not in GPUS or uuid not in baseline:
                         continue
                     b = baseline[uuid]
-                    v = [int(float(x)) for x in cols[1:15]]
+                    # Tolerate "N/A" (e.g. ECC disabled) without skipping the line.
+                    v = [_num(x) for x in cols[1:15]]
                     (vol_c, vol_u, agg_c_t, agg_u_t, agg_c_dm, agg_u_dm, agg_c_rf, agg_u_rf,
                      agg_c_l1, agg_u_l1, agg_c_l2, agg_u_l2, ret_s, ret_d) = v[:14]
                     pending = cols[15].strip().lower() == "yes"
@@ -701,14 +755,31 @@ def main():
         configure()
         return
     if sys.argv[1:] and sys.argv[1] == "--dry-run":
+        print("UnderVolta guard dry-run (no GPU calls, no files written)")
+        print("config: %s" % CONF_PATH)
+        print("gpus: name_match=%r expected=%d (0=any)" % (GPU_NAME_MATCH, _cfg_int("GPU_COUNT", 0)))
+        print("power: cap=%d W safe=%d W tiers warm=%dC/%dW hot=%dC/%dW crit=%dC/%dW recover=%dC/%ds"
+              % (POWER_MAX, POWER_SAFE, TEMP_WARM, POWER_WARM, TEMP_HOT, POWER_HOT,
+                 TEMP_CRIT, POWER_CRIT, TEMP_RECOVER, RECOVER_SECS))
+        print("temp shutdown: gpu>=%d C mem>=%d C | ecc_enforce=%s | sm_clock_lock=%r"
+              % (TEMP_SHUTDOWN, MEM_TEMP_SHUTDOWN, ECC_ENFORCE, LOCK_SM_CLOCK))
+        print("fan: path=%s duty=%d/255 channels=%d | poll=%ds fast_ecc=%dms"
+              % (FAN, FAN_DUTY, _fan_channels(), POLL, ECC_FAST_MS))
+        print("smi: %s | state=%s | log=%s" % (SMI, STATE_DIR, LOG))
         print("%6s %8s %10s" % ("temp", "limit", "action"))
         limit = POWER_MAX
         for t in (40, 55, 59, 60, 65, 66, 69, 70, 73, 74):
             new, note = decide(t, limit)
             print("%6d %8d %10s" % (t, new, note))
             limit = new
-        print("ECC any error / retired page / ECC mode fault / NVRM Xid / telemetry fail / temp >= %d C -> snapshot + full poweroff" % TEMP_SHUTDOWN)
+        print("ECC any error / retired page / ECC mode fault / NVRM Xid / telemetry fail / temp >= %d C -> snapshot + emergency stop (GPU work halted, caps lowered, host stays up)" % TEMP_SHUTDOWN)
         return
+    if sys.argv[1:] and sys.argv[1] in ("-h", "--help"):
+        print("usage: v100-guard.py [--configure | --dry-run | --emergency [reason] | --emergency-test [reason]]")
+        return
+    if sys.argv[1:] and sys.argv[1].startswith("-") and sys.argv[1] not in ("--emergency", "--emergency-test"):
+        print("v100-guard.py: unknown option %s (try --help)" % sys.argv[1], file=sys.stderr)
+        sys.exit(2)
     if sys.argv[1:] and sys.argv[1] == "--emergency-test":
         reason = " ".join(sys.argv[2:]) or "manual emergency-test"
         path = capture_snapshot("EMERGENCY DRY-RUN TEST (no poweroff): " + reason)
@@ -754,6 +825,14 @@ def main():
     log("guard starting: %s | cap %d W | tiers %d/%d/%d C -> %d/%d/%d W | shutdown>=%d C | fast ECC %dms | %s"
         % (", ".join(GPUS.values()), POWER_MAX, TEMP_WARM, TEMP_HOT, TEMP_CRIT,
            POWER_WARM, POWER_HOT, POWER_CRIT, TEMP_SHUTDOWN, ECC_FAST_MS, fan_report()))
+    # Publish a fresh armed heartbeat immediately so a guard restart after a
+    # long stop cannot be mistaken for a stale/hung guard before the first poll.
+    try:
+        _fsync_write(HEARTBEAT, json.dumps({
+            "ts": time.time(), "uptime": uptime_s(), "armed": True, "standby": False,
+            "gpus": {}, "fans": fan_report()}))
+    except Exception as err:
+        log("initial heartbeat write warning: %s" % err)
     stop_event.clear()
     wt = threading.Thread(target=ecc_watch_loop, args=(baseline,), daemon=True)
     wt.start()
@@ -790,7 +869,7 @@ def main():
                                     "vol_corr": vol_c, "vol_uncorr": vol_u, "agg_corr": agg_c, "agg_uncorr": agg_u,
                                     "retired_s": ret_s, "retired_d": ret_d, "pending": pending,
                                     "ecc_mode": cur_mode}
-                # ---- hard fault gates: snapshot + immediate system shutdown ----
+                # ---- hard fault gates: snapshot + emergency stop (no poweroff) ----
                 faults = []
                 desired_mode = "Enabled" if ECC_ENFORCE else "Disabled"
                 if cur_mode[0] != desired_mode or (ECC_ENFORCE and cur_mode[1] != "Enabled"):
@@ -820,7 +899,7 @@ def main():
                         log("%s CRITICAL temp=%d C -> stop inference, limit %d W; shutdown line %d C"
                             % (label, temp, POWER_CRIT, TEMP_SHUTDOWN))
                         for unit in STOP_UNITS:
-                            run(["/usr/bin/systemctl", "stop", unit], timeout=5.0)
+                            run([SYSTEMCTL, "stop", unit], timeout=5.0)
                         notify("STATUS=GPU thermal critical on %s" % label)
                     else:
                         log("%s %s temp=%d C -> power limit %d W" % (label, note, temp, new_limit))
@@ -832,10 +911,11 @@ def main():
                 else:
                     actual = configured_power(uuid)
                     if actual is not None and actual != x["limit"]:
-                        x["limit"] = actual
-                        log("%s power limit changed externally to %r; restoring %d W" % (label, actual, new_limit if new_limit != x["limit"] else x["limit"]))
-                        p = run([SMI, "-i", uuid, "--power-limit=%d" % x["limit"]], timeout=2.0)
-                        if p.returncode != 0:
+                        log("%s power limit changed externally to %r; restoring %d W" % (label, actual, new_limit))
+                        p = run([SMI, "-i", uuid, "--power-limit=%d" % new_limit], timeout=2.0)
+                        if p.returncode == 0:
+                            x["limit"] = new_limit
+                        else:
                             log("%s restoring power limit failed: %s" % (label, (p.stderr or p.stdout).strip()))
                 if temp <= TEMP_RECOVER:
                     x["cool_since"] = x["cool_since"] or time.monotonic()
