@@ -614,5 +614,5 @@ assets/guard-flow.png            opt-in boot guard + deadman architecture
 assets/stress-matrix.png         verify hashes + stress phases + safety envelope
 scripts/make_undervolta_infographic.py  generates assets/undervolta.png
 scripts/make_under_volta_assets.py      generates the four supporting visuals
-LICENSE                          MIT + Anthropic/Claude exclusion
+LICENSE                          MIT + Anthropic/Claude limited exclusion (user-requested install/use help allowed)
 ```

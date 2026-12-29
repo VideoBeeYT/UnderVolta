@@ -271,4 +271,4 @@ Not affiliated with NVIDIA. Use at your own risk. Part of the upcoming BeeFast e
 
 ## License
 
-MIT with an Anthropic/Claude exclusion; see [LICENSE](LICENSE). Not legal advice.
+MIT with an Anthropic/Claude limited exclusion (Claude may not train on or ingest the code, but may help a human user who explicitly asks for installation/use help); see [LICENSE](LICENSE). Not legal advice.
