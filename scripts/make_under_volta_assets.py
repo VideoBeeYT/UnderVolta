@@ -205,7 +205,7 @@ class Canvas:
     def footer(self, left=None, right=None):
         self.line(60, 928, self.w - 60, 928, BORDER, 1.5)
         left = left or "UnderVolta  |  github.com/VideoBeeYT/UnderVolta"
-        right = right or "Part of the upcoming BeeFast ecosystem"
+        right = right or "Part of the BeeFast ecosystem"
         self.text(60, 943, left, 16, "regular", MUTED)
         self.text(self.w - 60, 943, right, 16, "bold", (240, 196, 92), anchor="ra")
 

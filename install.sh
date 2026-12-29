@@ -72,7 +72,7 @@ per card.
 
 The default floor is ONE UNIFORM +100 for every GPU (GPU0=GPU1=GPU2=GPU3=100):
 GPU numbering says nothing about silicon. Runtime offsets are per-GPU after
-calibration or explicit overrides (e.g. reference rig: GPU0 +200 / GPU1 +100).
+calibration or explicit overrides (e.g. reference rig: GPU0 +200 / GPU1 +200).
 Matching a vBIOS does NOT mean an offset is safe for your card; start at the
 +100 floor, verify + stress + soak, or let --calibrate search safely per GPU
 (quick probes, power-plateau/fault stop, backoff margin, final soak). Explicit
@@ -522,7 +522,7 @@ fi
 if [ "$CALIBRATE" = 1 ]; then
   echo "NOTE: smart calibration will search per-GPU offsets starting at the uniform +100 floor; a matching vBIOS does NOT guarantee any offset is safe (silicon variation)."
 else
-  echo "NOTE: requested offsets GPU0=+${GPU0_OFFSET}, GPU1+=+${GPU1_OFFSET} (default floor is ONE UNIFORM +100 for every GPU; GPU numbering says nothing about silicon; runtime offsets are per-GPU after calibration/overrides, e.g. reference rig GPU0 +200 / GPU1 +100). A matching vBIOS does NOT mean an offset is safe: verify + stress + soak, or use --calibrate for a smart per-GPU search. High reference values must be explicit and are not guaranteed."
+  echo "NOTE: requested offsets GPU0=+${GPU0_OFFSET}, GPU1+=+${GPU1_OFFSET} (default floor is ONE UNIFORM +100 for every GPU; GPU numbering says nothing about silicon; runtime offsets are per-GPU after calibration/overrides, e.g. reference rig GPU0 +200 / GPU1 +200). A matching vBIOS does NOT mean an offset is safe: verify + stress + soak, or use --calibrate for a smart per-GPU search. High reference values must be explicit and are not guaranteed."
 fi
 
 # 1) Install payload manifest (metadata/hashes only), config template, scripts and units.

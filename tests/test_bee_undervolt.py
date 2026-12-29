@@ -23,7 +23,8 @@ REPO = Path(__file__).resolve().parents[1]
 SCRIPT = REPO / "scripts" / "bee-undervolt"
 CUDA_SRC = REPO / "scripts" / "stress" / "bee_gpu_stress.cu"
 GENERATOR = REPO / "tools" / "build_vfe_payload.py"
-FIXTURE_DIR = Path(os.environ.get("UNDERVOLTA_FIXTURE_DIR", r"C:\Users\gabri\v100-offline"))
+_FIXTURE_ENV = os.environ.get("UNDERVOLTA_FIXTURE_DIR", "").strip()
+FIXTURE_DIR = Path(_FIXTURE_ENV) if _FIXTURE_ENV else (Path(__file__).resolve().parent / "fixtures")
 HAVE_FIXTURES = (FIXTURE_DIR / "gpu0_vbios_backup.rom").is_file() and \
                 (FIXTURE_DIR / "gpu1_vbios_backup.rom").is_file() and \
                 (FIXTURE_DIR / "undervolt_payloads").is_dir()

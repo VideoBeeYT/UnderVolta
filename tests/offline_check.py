@@ -429,7 +429,7 @@ def test_guard_units(tmp):
           and g2._CFG.get("V100S_POWER_CAP_W") == "250"
           and g2._CFG.get("V100S_SM_CLOCK_LOCK") == "skip", repr({k: g2._CFG.get(k) for k in (
               "V100_POWER_CAP_W", "V100_SM_CLOCK_LOCK", "V100S_POWER_CAP_W", "V100S_SM_CLOCK_LOCK")}))
-    check("conf example STOP_UNITS 3", len(g2.STOP_UNITS) == 3, repr(g2.STOP_UNITS))
+    check("conf example STOP_UNITS empty default", len(g2.STOP_UNITS) == 0, repr(g2.STOP_UNITS))
     check("conf example NVIDIA_SMI", g2.SMI == "nvidia-smi", repr(g2.SMI))
 
 

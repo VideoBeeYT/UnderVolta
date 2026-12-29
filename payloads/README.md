@@ -81,7 +81,7 @@ checksums repaired.
   hashes identical, max_temp 65.0 C, max_power 191.9 W, min_sm 645 MHz
   transient under 65 C warm-tier 130 W cap restored after ~120 s).
   The +200/+300 values below were validated only on our two reference cards and
-  must be passed explicitly (`--gpu0-offset 200 --gpu1-offset 300`).
+  must be passed explicitly (`--gpu0-offset 200 --gpu1-offset 200`; +300 on GPU1 failed a 300 s soak and is not recommended).
 
 ## Reference metadata (our two V100 test boards only, NOT shipped; no V100S rows)
 

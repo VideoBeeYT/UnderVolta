@@ -6,9 +6,11 @@
 
 **Support this project:** Please click **Star** and **Watch** on this repository so it ranks higher on GitHub and gets recommended to more people. That's the least you can do to support my work!
 
+**Using an AI coding agent?** Hand it [AGENTS.md](AGENTS.md) - a step-by-step setup, validation and recovery playbook written for AI assistants.
+
 ![UnderVolta](assets/undervolta.png)
 
-*Part of the upcoming BeeFast ecosystem.*
+*Part of the [BeeFast](https://github.com/VideoBeeYT/BeeFast) ecosystem.*
 
 ## If something goes wrong (recovery quick start)
 
@@ -83,6 +85,15 @@ Both are Volta GV100 (`sm_70`) and use the same RAM-only VFE mechanism, with dif
 - The uniform **+100** offset floor applies to both models, but V100S undervolt settings are **untested on our rig**: use `verify`, hard stress and `--calibrate` (300 s soak default) before persisting; start conservative and back off on any anomaly.
 - Mixed V100 + V100S systems are handled **per card**: each card needs its own vBIOS dump and gets its own payload and per-GPU offset; the guard applies per-card model settings via `V100_POWER_CAP_W=200` / `V100_SM_CLOCK_LOCK=1380,1380` and `V100S_POWER_CAP_W=250` / `V100S_SM_CLOCK_LOCK=skip` (no lock; `-rgc` releases any prior lock). Reference manifest rows cover only our two V100 cards.
 
+## Prerequisites
+
+- Linux x86_64 with `systemd` and root/`sudo` access (the installer writes `/etc`, systemd units and the NVIDIA driver registry).
+- One or more NVIDIA Tesla V100 or V100S GPUs visible to `nvidia-smi`, with ECC enabled and stock HBM clocks (never overclock HBM).
+- NVIDIA driver plus the **CUDA Toolkit** with `nvcc` on `PATH` or at `/usr/local/cuda/bin/nvcc`; the installer compiles the stress/verify helper and exits 1 without `nvcc`.
+- Python 3 (stdlib only) for the payload generator/CLI helpers, and `bash`.
+- A **read-only full vBIOS dump for each card** (NVFlash `--save` or Linux sysfs ROM; never flash/write), or an explicit payload built from that card's own dump. No firmware is shipped in this repo.
+- About 50 MB of free disk space for the repo, tools and temporary payloads.
+
 ## Quick start
 
 ### 1. Back up each card's own vBIOS (read-only)
@@ -150,7 +161,7 @@ soak default is **300 s** (`--soak-seconds`; `60` is faster/less conservative,
 `0` skips); soak failure backs off 50 and retries once (still failing aborts).
 It writes chosen per-GPU payloads/offsets to `/etc/v100/undervolt.conf` and
 leaves the chosen RAM override applied for this boot. With defaults expect
-roughly **7-9 minutes** (up to five 15 s screening probes + apply/verify overhead + decisive 300 s soak); `--soak-seconds 60` takes roughly 3 minutes. Screening probes are only a quick filter; the final soak is the safety gate. Probe seconds, step,
+roughly **6-8 minutes** (up to four 15 s screening probes at the default max +250 + apply/verify overhead + decisive 300 s soak); `--soak-seconds 60` takes roughly 3 minutes. Screening probes are only a quick filter; the final soak is the safety gate. Probe seconds, step,
 backoff and plateau threshold are tunable in `bee-undervolt calibrate --help`.
 `--calibrate` needs own dumps for every detected GPU and cannot be combined with
 `--offset`/`--gpu*-offset`, `--gpuN-payload`, or `--no-apply`; boot units stay
@@ -255,7 +266,7 @@ The flash is never modified, so a reboot always restores stock firmware.
 - [scvxzf1/v100-vbios-research](https://github.com/scvxzf1/v100-vbios-research)
 - [Panchovix/nvidia-vbios-vix-editor](https://github.com/Panchovix/nvidia-vbios-vix-editor)
 
-Not affiliated with NVIDIA. Use at your own risk. Part of the upcoming BeeFast ecosystem.
+Not affiliated with NVIDIA. Use at your own risk. Part of the [BeeFast](https://github.com/VideoBeeYT/BeeFast) ecosystem.
 
 ## License
 

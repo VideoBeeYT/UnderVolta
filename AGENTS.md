@@ -196,20 +196,21 @@ after GPU1's +300 failure passed.
   - Algorithm: for each GPU independently, start at +100 and step +50 up to
     max-offset. Each step generates candidate payloads from that card's own
     dump, applies them, and runs a 15 s guarded screening stress/verify probe. Stop a GPU
-    when power gain plateaus (<2.5 W), temperature safety limit or >105% cap anomalys are
+    when power gain plateaus (<2.5 W), temperature safety limit or >105% cap anomalies are
     reached, max-offset is reached, or any fault occurs (hash mismatch,
     ECC/Xid/temperature/memory/guard latch). **Every stop (plateau, thermal
-    limit, power limit, reached max) also applies the 50 backoff (one full +50 step)**
-    (`chosen = max(+100, candidate - 30)`), so calibration never selects the
-    exact top tested offset without margin. A fault backs off 30 from the last
-    safe offset; if the +100 floor itself fails, calibration aborts. After all
+    limit, power limit, reached max) also applies the backoff (default 50, one
+    full +50 step)** (`chosen = max(+100, candidate - backoff)`), so calibration
+    never selects the exact top tested offset without margin. A fault backs off
+    by the backoff (default 50) from the last safe offset; if the +100 floor
+    itself fails, calibration aborts. After all
     GPUs settle, apply the chosen offsets and run one final soak (300 s
     default; soak failure backs off 50 and retries once, still failing aborts).
     It updates `/etc/v100/undervolt.conf` with chosen per-GPU payloads/offsets
     and `GPU<n>_OFFSET` (offsets may differ per GPU and are backed off), leaves
     the chosen RAM override applied for this boot, and does not enable boot
-    units. Time estimate with defaults: roughly **6-8 minutes** (up to five 15 s
-    probes + apply/verify overhead + 300 s soak); `--soak-seconds 60` runs in
+    units. Time estimate with defaults: roughly **6-8 minutes** (up to four 15 s
+    probes at the default max +250 + apply/verify overhead + 300 s soak); `--soak-seconds 60` runs in
     roughly 2-3 minutes but is less conservative.
 - Always finish with `verify` + a full 300 s hard stress (`--stress-seconds 30`
   from install is only a 30 s install-time check, not a sustained soak) plus a

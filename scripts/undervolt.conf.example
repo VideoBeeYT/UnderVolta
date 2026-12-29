@@ -68,6 +68,7 @@ ECC_FAST_MS=100
 GPU_NAME_MATCH=V100
 GPU_COUNT=0
 # Services the guard stops on thermal critical / emergency (comma-separated, may be empty)
-STOP_UNITS=project-neo.service,qwen4.service,chinook-qwen4.service
+# Optional: comma-separated systemd units to stop on emergency (missing units are ignored).
+STOP_UNITS=
 # nvidia-smi command name or absolute path
 NVIDIA_SMI=nvidia-smi

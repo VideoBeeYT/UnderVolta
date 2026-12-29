@@ -1,0 +1,30 @@
+name: checks
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline-checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Shell syntax checks
+        run: |
+          bash -n install.sh
+          for f in scripts/*.sh; do
+            [ -e "$f" ] || continue
+            bash -n "$f"
+          done
+      - name: Offline checks
+        run: python3 tests/offline_check.py
+      - name: Unit tests
+        run: python3 -m unittest discover -s tests -p "test_b*.py" -v

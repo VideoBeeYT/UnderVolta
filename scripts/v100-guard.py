@@ -155,7 +155,7 @@ MAX_FAILS = 8
 XID_RE = re.compile(r"NVRM: Xid.*")
 ECC_FAST_MS = _cfg_int("ECC_FAST_MS", 100)
 GPU_NAME_MATCH = _CFG.get("GPU_NAME_MATCH", "V100")
-STOP_UNITS = tuple(u.strip() for u in _CFG.get("STOP_UNITS", "project-neo.service,qwen4.service,chinook-qwen4.service").split(",") if u.strip())
+STOP_UNITS = tuple(u.strip() for u in _CFG.get("STOP_UNITS", "").split(",") if u.strip())
 SUPPORTED_GPU_TEXT = "NVIDIA Tesla V100 / Tesla V100S (sm_70)"
 # Per-model safe defaults. V100S is a 250 W TDP card with ~1597 MHz stock boost;
 # forcing 1380 MHz or a 200 W cap would throttle it. V100 keeps global config.

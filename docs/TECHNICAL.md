@@ -38,7 +38,7 @@ V100S PCIe 32GB**. Both are Volta GV100 (`sm_70`).
     logs skipped.
   - Thermal tiers, ECC, fans and emergency cap (`POWER_SAFE_W`) are shared;
     calibration uses each GPU's model power cap for its power limit/plateau
-    (V100 200 W -> 194 W limit; V100S 250 W -> 242.5 W limit) and the same
+    (V100 200 W -> 210 W = 105% cap; V100S 250 W -> 262.5 W = 105% cap) and the same
     70 C TEMP_HOT_C thermal stop, without touching clocks.
   - Config records `GPU<n>_MODEL` and `GPU_MODELS`; `GPU_NAME_MATCH=V100`
     (default) accepts both models, `GPU_NAME_MATCH=V100S` restricts to V100S.
@@ -145,18 +145,19 @@ After editing, every additive checksum of every PCI/NPDS image must be repaired 
   card's own dump, applies each step, runs quick stress/verify probes, and stops
   on a power plateau (<2.5 W gain), temperature safety limit or >105% cap anomaly, max offset,
   or any fault (hash/ECC/Xid/temp/memory/guard latch). **Every stop (plateau,
-  thermal limit, power >105% cap anomaly, reached max) applies a 50 safety backoff (one full +50 step)**
-  (`chosen = max(+100, candidate - 30)`), so calibration never selects the
-  exact top tested offset without margin. A fault backs off 30 from the last
-  safe offset (abort if the +100 floor fails). After all GPUs settle it applies
-  the chosen offsets and runs the final soak; soak failure backs off 30 and
-  retries once, still failing aborts. `install.sh --calibrate` requires own
+  thermal limit, power >105% cap anomaly, reached max) applies the backoff
+  (default 50, one full +50 step)** (`chosen = max(+100, candidate - backoff)`),
+  so calibration never selects the exact top tested offset without margin. A
+  fault backs off by the backoff (default 50) from the last safe offset (abort
+  if the +100 floor fails). After all GPUs settle it applies the chosen offsets
+  and runs the final soak; soak failure backs off by the backoff (default 50)
+  and retries once, still failing aborts. `install.sh --calibrate` requires own
   dumps for every GPU and rejects `--offset`/`--gpu*-offset`, `--gpuN-payload`,
   and `--no-apply`; it requires the nvcc-built stress binary. It writes chosen
   per-GPU payloads/offsets (`GPU<n>_OFFSET`) to `/etc/v100/undervolt.conf` and
   leaves the RAM override applied for the current boot without enabling boot
-  persistence. With defaults expect roughly **6-8 minutes** (up to five 15 s
-  probes plus apply/verify overhead plus a 300 s soak); `--soak-seconds 60`
+  persistence. With defaults expect roughly **6-8 minutes** (up to four 15 s
+  probes at the default max +250 plus apply/verify overhead plus a 300 s soak); `--soak-seconds 60`
   takes roughly 2-3 minutes but is less conservative.
 - **Mixed/different vBIOS versions across cards are supported only if every
   card is covered** by its own dump/payload. Our reference rig is mixed:
@@ -181,7 +182,6 @@ This ladder is the original research data (short tests) on our two cards. Full l
 | Test | Duration | Result on reference rig |
 | --- | ---: | --- |
 | Install-time hard stress (NOT a sustained soak) | 30 s | max temp 48 C, max power 175.7 W, min SM clock 1380 MHz, 0 ECC/Xid/memory errors, hashes identical to stock |
-| Sustained soak at old +300 | failed at ~94 s | FAILED on GPU1: Xid 172 (`LRF, Uncorrectable SRAM error in GPC 5 TPC 2`), Xid 48 uncorrectable ECC, Xid 13 Graphics Exception. Guard's 100 ms fast ECC watcher latched `emergency.lock` and halted workloads cleanly at 61 C / 186.2 W / 1380 MHz (50 s mix + ~44 s tc) |
 | Sustained soak at old +300 | failed at ~94 s | FAILED on **GPU1 only**: Xid 172 (`LRF, Uncorrectable SRAM error in GPC 5 TPC 2`), Xid 48 uncorrectable ECC, Xid 13 Graphics Exception. Guard's 100 ms ECC watcher latched `emergency.lock` and halted workloads cleanly at 61 C / 186.2 W / 1380 MHz. GPU0 did NOT fail and stayed at +200 |
 | Sustained soak at corrected per-card offsets (GPU0 +200 / GPU1 +200) | 300 s (6 phases x 50 s: mix/tc/mem x2) | **STRESS OK**; 0 ECC/Xid/memory errors; deterministic hashes identical to stock on both GPUs; `max_temp=65.0 C`, `max_power=191.9 W`, `min_sm=645 MHz`. 65 C hit the guard warm tier: temporary 130 W cap restored to 200 W after ~120 s cooldown; min SM 645 MHz was transient under that cap (idle/normal 1380 MHz). Reference rig persisted at GPU0 +200 / GPU1 +200 |
 
@@ -262,7 +262,7 @@ If no matching GPUs are visible, the guard writes a standby baseline and runs un
   - After temperature falls to `TEMP_RECOVER_C` (60 C) for `RECOVER_SECS` (120 s), the cap is restored to `POWER_CAP_W`.
 - **Emergency response** (no auto poweroff):
   1. Latches `/run/v100-guard/emergency.lock` (atomic create; later triggers are ignored).
-  2. Stops configured `STOP_UNITS` (`project-neo.service`, `qwen4.service`, `chinook-qwen4.service` by default), kills known server process patterns, and terminates/kills all remaining GPU compute PIDs.
+  2. Stops configured `STOP_UNITS` (empty by default; optional comma-separated systemd units for your inference service, missing units ignored), kills known server process patterns, and terminates/kills all remaining GPU compute PIDs.
   3. Sets every GPU to `POWER_SAFE_W` (default 100 W) and sets fans to the configured duty when a fan controller is configured.
   4. Writes a timestamped diagnostic snapshot `/var/log/v100-emergency-<stamp>.log` plus `/var/log/v100-emergency-latest.log`, syncs, and stays up with the latch in place.
 - **Clearing the latch**: `sudo bee-undervolt emergency-clear` stops deadman timer/service and health, removes the latch, restores `POWER_CAP_W` on every GPU, **restarts `v100-dual-protection.service` so `guard --configure` records a fresh ECC/Xid baseline**, then restarts `v100-dual-health.service` and `v100-deadman.timer` (verifying both active; exit 2 on any failure). Without that protection reconfigure, persistent aggregate ECC counters from the fault can immediately re-latch the lock when health restarts. Aggregate double-bit counters can persist until driver reload; after our GPU1 Xid 48 failure, GPU1 was moved off +300 while GPU0 stayed at +200 (and later passed a 300 s soak at +200), and the fresh 300 s soak at GPU0 +200 / GPU1 +200 passed cleanly (max temp 65.0 C, max power 191.9 W, 0 errors, hashes identical). Inspect the logs and ECC counters first; if a real hardware-like fault recurs at the lower offset, revert to stock.
