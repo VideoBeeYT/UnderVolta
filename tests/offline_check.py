@@ -143,6 +143,84 @@ def test_guard_units(tmp):
     check("guard fan_set clamps duty to 255", (fak_fan / "pwm2").read_text().strip() == "255")
     g.FAN = old_fan
 
+    # Fan modes: quiet=217 default, max=255, custom=FAN_PWM; invalid falls back quiet.
+    for idx, (mode, pwm, want_mode, want_duty) in enumerate([
+            ("quiet", "50", "quiet", 217),
+            ("quiet", "217", "quiet", 217),
+            ("max", "50", "max", 255),
+            ("custom", "128", "custom", 128),
+            ("custom", "0", "custom", 0),
+            ("custom", "255", "custom", 255),
+            ("custom", "999", "custom", 255),
+            ("custom", "-5", "custom", 217),
+            ("custom", "abc", "custom", 217),
+            ("turbo", "50", "quiet", 217),
+    ]):
+        fconf = tmp / ("fanmode%d.conf" % idx)
+        fconf.write_text("FAN_PATH=none\nFAN_MODE=%s\nFAN_PWM=%s\n" % (mode, pwm))
+        gm = load_module("ut_guard_fanmode%d" % idx, GUARD, {
+            "BEE_UNDERVOLT_CONF": str(fconf),
+            "V100_GUARD_STATE_DIR": str(tmp / ("fmstate%d" % idx)),
+            "V100_GUARD_LOG": str(tmp / "guard.log"),
+        })
+        check("guard fan mode %r pwm %r -> mode %s duty %d" % (mode, pwm, want_mode, want_duty),
+              gm.FAN_MODE == want_mode and gm.FAN_DUTY == want_duty,
+              "mode=%r duty=%r fallback=%r" % (gm.FAN_MODE, gm.FAN_DUTY, gm.FAN_MODE_FALLBACK))
+    check("guard _resolve_fan_duty max=255 quiet=217 custom clamps",
+          g._resolve_fan_duty("max", 1) == 255 and g._resolve_fan_duty("quiet", 255) == 217
+          and g._resolve_fan_duty("custom", 200) == 200
+          and g._resolve_fan_duty("custom", 300) == 255,
+          (g._resolve_fan_duty("max", 1), g._resolve_fan_duty("quiet", 255)))
+
+    # Guard critical/emergency paths force 255 even in quiet/custom mode.
+    mode_fan = tmp / "modefan"
+    mode_fan.mkdir()
+    (mode_fan / "pwm1").write_text("50\n")
+    (mode_fan / "pwm1_enable").write_text("0\n")
+    mconf = tmp / "quietfan.conf"
+    mconf.write_text("FAN_PATH=%s\nFAN_MODE=quiet\nFAN_PWM=50\nFAN_CHANNELS=1\nFAN_PWM_CHANNELS=1\n"
+                     % mode_fan.as_posix())
+    gm = load_module("ut_guard_quietfan", GUARD, {
+        "BEE_UNDERVOLT_CONF": str(mconf),
+        "V100_GUARD_STATE_DIR": str(tmp / "qstate"),
+        "V100_GUARD_LOG": str(tmp / "guard.log"),
+        "V100_GUARD_EMERG_DIR": str(tmp / "qemerg"),
+    })
+    gm.fan_normal()
+    check("guard quiet mode normal fan 217", (mode_fan / "pwm1").read_text().strip() == "217")
+    gm.fan_full()
+    check("guard fan_full forces 255 in quiet mode", (mode_fan / "pwm1").read_text().strip() == "255")
+    gm.fan_normal()
+    check("guard fan_normal restores quiet 217", (mode_fan / "pwm1").read_text().strip() == "217")
+    check("guard critical temp forces full fan decision",
+          gm.fan_should_force_full({"g": {"temp": 74, "mem_temp": 60}}) is False
+          and gm.fan_should_force_full({"g": {"temp": 75, "mem_temp": 60}}) is True
+          and gm.fan_should_force_full({"g": {"temp": 60, "mem_temp": 75}}) is True,
+          "thresholds")
+    # Custom 0 normal vs emergency: emergency_shutdown must still write 255.
+    zero_fan = tmp / "zerofan"
+    zero_fan.mkdir()
+    (zero_fan / "pwm1").write_text("50\n")
+    (zero_fan / "pwm1_enable").write_text("0\n")
+    zconf = tmp / "zerofan.conf"
+    zconf.write_text("FAN_PATH=%s\nFAN_MODE=custom\nFAN_PWM=0\nFAN_CHANNELS=1\nFAN_PWM_CHANNELS=1\n"
+                     % zero_fan.as_posix())
+    gz = load_module("ut_guard_zerofan", GUARD, {
+        "BEE_UNDERVOLT_CONF": str(zconf),
+        "V100_GUARD_STATE_DIR": str(tmp / "zstate"),
+        "V100_GUARD_LOG": str(tmp / "guard.log"),
+        "V100_GUARD_EMERG_DIR": str(tmp / "zemerg"),
+    })
+    gz.fan_normal()
+    check("guard custom PWM 0 writes 0 in normal mode", (zero_fan / "pwm1").read_text().strip() == "0")
+    gz.GPUS["u-test"] = "GPU0 test"
+    gz.stop_gpu_workloads = lambda: None
+    gz.capture_snapshot = lambda reason: tmp / "zsnap.log"
+    gz.run = lambda args, timeout=2.0: SimpleNamespace(returncode=0, stdout="", stderr="")
+    gz.emergency_shutdown("fan emergency override test")
+    check("guard emergency forces 255 even with custom PWM 0",
+          (zero_fan / "pwm1").read_text().strip() == "255", (zero_fan / "pwm1").read_text())
+
     bdf_cases = {
         "0000:02:00.0": "0000:02:00.0",
         "00000000:02:00.0": "0000:02:00.0",
@@ -349,7 +427,14 @@ def test_guard_units(tmp):
     g.run = lambda args, timeout=3.0: conf_calls.append(list(args)) or SimpleNamespace(
         returncode=0, stdout="", stderr="")
     g._fsync_write = lambda path, text: Path(path).write_text(text)
+    g.FAN = fak_fan
+    (fak_fan / "pwm2").write_text("50\n")
     g.configure()
+    check("guard configure applies normal fan duty (217 quiet), not emergency 255",
+          (fak_fan / "pwm2").read_text().strip() == "217"
+          and (fak_fan / "pwm4").read_text().strip() == "217",
+          ((fak_fan / "pwm2").read_text(), (fak_fan / "pwm4").read_text()))
+    g.FAN = old_fan
     check("guard configure V100 cap 200 + lgc 1380",
           [g.SMI, "-i", "u-v100", "--power-limit=200"] in conf_calls
           and [g.SMI, "-i", "u-v100", "-lgc", "1380,1380"] in conf_calls, repr(conf_calls))
@@ -375,6 +460,9 @@ def test_guard_units(tmp):
     check("guard --dry-run prints V100/V100S model defaults",
           "Tesla V100 / Tesla V100S" in r.stdout and "V100S cap=" in r.stdout
           and "V100 cap=" in r.stdout, r.stdout[:800])
+    check("guard --dry-run prints fan mode quiet 217 + emergency 255",
+          "mode=quiet normal=217/255" in r.stdout and "emergency=255/255" in r.stdout,
+          r.stdout[:1200])
     check("guard --dry-run no 'full poweroff' text", "full poweroff" not in r.stdout.lower())
     check("guard --dry-run writes no state", not dry_state.exists())
     r = subprocess.run([sys.executable, str(GUARD), "--help"], capture_output=True, text=True, env=env)
@@ -423,6 +511,11 @@ def test_guard_units(tmp):
     check("conf example FAN_PATH auto", g2._CFG.get("FAN_PATH") == "auto", repr(g2._CFG.get("FAN_PATH")))
     check("conf example GPU_COUNT int 0", g2._cfg_int("GPU_COUNT", -1) == 0)
     check("conf example FAN_PWM_CHANNELS 1,2,3", g2._fan_channel_list() == [1, 2, 3], repr(g2._fan_channel_list()))
+    check("conf example fan mode default quiet 85% (217) + 255 emergency",
+          g2.FAN_MODE == "quiet" and g2.FAN_DUTY == 217
+          and g2._CFG.get("FAN_MODE") == "quiet" and g2._CFG.get("FAN_PWM") == "217"
+          and "emergency=255/255" in g2._fan_mode_summary(),
+          (g2.FAN_MODE, g2.FAN_DUTY, g2._fan_mode_summary()))
     check("conf example V100/V100S model policy keys",
           g2._CFG.get("V100_POWER_CAP_W") == "200"
           and g2._CFG.get("V100_SM_CLOCK_LOCK") == "1380,1380"
@@ -656,8 +749,15 @@ def test_units_and_install_text():
                   "--gpu0-dump", "--gpu1-dump", "--gpu2-dump", "--gpu3-dump",
                   "--gpu2-payload", "--gpu3-payload", "--persist", "--fan-discover",
                   "--offset", "--calibrate", "--soak-seconds", "--max-offset",
+                  "--fan-mode", "--fan-pwm",
                   "v100-fan-max.sh"):
         check("install.sh handles %s" % token, token in inst)
+    check("install.sh writes --fan-mode/--fan-pwm to undervolt.conf",
+          "FAN_CONF_UPDATES+=(\"FAN_MODE=$FAN_MODE_FLAG\")" in inst
+          and "FAN_CONF_UPDATES+=(\"FAN_PWM=$FAN_PWM_FLAG\")" in inst
+          and "FAN_MODE_FLAG=\"custom\"" in inst
+          and "--fan-mode must be quiet, max, or custom" in inst
+          and "--fan-pwm must be an integer 0..255" in inst)
     check("install.sh uniform default floor +100 for every GPU",
           "GPU0_OFFSET=100\n" in inst and "GPU1_OFFSET=100\n" in inst
           and "GPU0_OFFSET=20\n" not in inst and "GPU1_OFFSET=35\n" not in inst
@@ -718,6 +818,9 @@ def test_units_and_install_text():
     check("install.sh usage documents calibrate + dump check helper",
           all(t in usage_txt for t in ("--calibrate", "--soak-seconds", "--max-offset",
                                        "--offset", "--check-dump", "NVFlash", "sysfs")))
+    check("install.sh usage documents fan modes quiet/max/custom + emergency 255",
+          all(t in usage_txt for t in ("--fan-mode", "quiet", "max", "custom",
+                                       "--fan-pwm", "217", "255", "ALWAYS force 255")))
     check("install.sh usage documents Tesla V100 + V100S support/untested defaults",
           all(t in usage_txt for t in ("Tesla V100", "V100S", "UNTESTED", "250 W",
                                        "1597", "1107", "skip", "Mixed V100 + V100S")))
@@ -894,11 +997,37 @@ def test_shell(bash, tmp):
     r = subprocess.run([bash, str(INSTALL), "--offset", "abc"], capture_output=True, text=True)
     check("install.sh rejects non-integer --offset",
           r.returncode == 1 and "positive integer" in r.stderr, r.stderr)
+    r = subprocess.run([bash, str(INSTALL), "--fan-mode", "turbo"], capture_output=True, text=True)
+    check("install.sh rejects invalid --fan-mode",
+          r.returncode == 1 and "--fan-mode must be quiet, max, or custom" in r.stderr, r.stderr)
+    r = subprocess.run([bash, str(INSTALL), "--fan-mode"], capture_output=True, text=True)
+    check("install.sh --fan-mode missing value fails cleanly",
+          r.returncode == 1 and "requires a value" in r.stderr, r.stderr)
+    r = subprocess.run([bash, str(INSTALL), "--fan-pwm", "256"], capture_output=True, text=True)
+    check("install.sh rejects --fan-pwm above 255",
+          r.returncode == 1 and "integer 0..255" in r.stderr, r.stderr)
+    r = subprocess.run([bash, str(INSTALL), "--fan-pwm", "-1"], capture_output=True, text=True)
+    check("install.sh rejects negative --fan-pwm",
+          r.returncode == 1 and "integer 0..255" in r.stderr, r.stderr)
+    r = subprocess.run([bash, str(INSTALL), "--fan-pwm", "abc"], capture_output=True, text=True)
+    check("install.sh rejects non-integer --fan-pwm",
+          r.returncode == 1 and "integer 0..255" in r.stderr, r.stderr)
+    r = subprocess.run([bash, str(INSTALL), "--fan-pwm", "999999999999"], capture_output=True, text=True)
+    check("install.sh rejects huge --fan-pwm",
+          r.returncode == 1 and "integer 0..255" in r.stderr, r.stderr)
+    r = subprocess.run([bash, str(INSTALL), "--fan-mode", "custom", "--fan-pwm", "0"],
+                       capture_output=True, text=True)
+    check("install.sh warns on custom --fan-pwm 0 (then root check)",
+          "emergency/critical guard paths still force 255" in r.stderr, r.stderr)
+    r = subprocess.run([bash, str(INSTALL), "--fan-pwm", "128"], capture_output=True, text=True)
+    check("install.sh --fan-pwm alone implies FAN_MODE=custom",
+          "selecting FAN_MODE=custom" in (r.stdout + r.stderr), r.stdout + r.stderr)
     r = subprocess.run([bash, str(INSTALL), "--help"], capture_output=True, text=True)
     check("install.sh help documents try/persist/dumps/uniform +100/calibrate",
           all(t in r.stdout for t in ("--gpu0-dump", "--gpu1-dump", "--persist", "--fan-discover",
                                      "TRY-BEFORE-BOOT", "UNIFORM +100", "--calibrate",
-                                     "--soak-seconds", "--max-offset", "--check-dump")))
+                                     "--soak-seconds", "--max-offset", "--check-dump",
+                                     "--fan-mode", "--fan-pwm", "quiet", "max", "custom")))
     if hasattr(os, "geteuid") and os.geteuid() != 0:
         r = subprocess.run([bash, str(INSTALL), "--no-apply"], capture_output=True, text=True)
         check("install.sh requires root", r.returncode == 1 and "root" in r.stderr, r.stderr)
@@ -912,7 +1041,7 @@ def test_shell(bash, tmp):
         (chip / ("pwm%d_enable" % n)).write_text("1\n")
         (chip / ("fan%d_input" % n)).write_text("1500\n")
     fconf = tmp / "fan.conf"
-    fconf.write_text("FAN_PATH=auto\nFAN_PWM=217\nFAN_CHANNELS=3\n")
+    fconf.write_text("FAN_PATH=auto\nFAN_MODE=max\nFAN_PWM=50\nFAN_CHANNELS=3\n")
     fenv = dict(os.environ, BEE_UNDERVOLT_CONF=fconf.as_posix(),
                 V100_FAN_SYSFS_ROOT=fakeroot.as_posix(),
                 V100_FAN_SMI="/nonexistent/nvidia-smi",
@@ -923,7 +1052,7 @@ def test_shell(bash, tmp):
     check("fan discovery finds platform f71882fg channels",
           "pwm1" in r.stdout and "pwm2" in r.stdout and "selected mapping" in r.stdout, r.stdout)
     check("fan discovery --dry-run does not change config",
-          fconf.read_text() == "FAN_PATH=auto\nFAN_PWM=217\nFAN_CHANNELS=3\n", fconf.read_text())
+          fconf.read_text() == "FAN_PATH=auto\nFAN_MODE=max\nFAN_PWM=50\nFAN_CHANNELS=3\n", fconf.read_text())
     check("fan discovery restores original PWM after probe",
           (chip / "pwm1").read_text().strip() == "128" and (chip / "pwm2").read_text().strip() == "128",
           (chip / "pwm1").read_text())
@@ -931,11 +1060,12 @@ def test_shell(bash, tmp):
                        capture_output=True, text=True, env=fenv)
     check("fan discovery persists mapping rc 0", r.returncode == 0, r.stdout + r.stderr)
     ftxt = fconf.read_text()
-    check("fan discovery writes FAN_PATH + FAN_PWM_CHANNELS",
-          "FAN_PATH=" in ftxt and "f71882fg.656" in ftxt and "FAN_PWM_CHANNELS=1,2" in ftxt, ftxt)
-    check("fan discovery applies and verifies configured duty",
-          "verified pwm1=217" in r.stdout and "verified pwm2=217" in r.stdout
-          and (chip / "pwm1").read_text().strip() == "217" and (chip / "pwm2").read_text().strip() == "217",
+    check("fan discovery writes FAN_PATH + FAN_PWM_CHANNELS and preserves FAN_MODE",
+          "FAN_PATH=" in ftxt and "f71882fg.656" in ftxt and "FAN_PWM_CHANNELS=1,2" in ftxt
+          and "FAN_MODE=max" in ftxt, ftxt)
+    check("fan discovery applies/verifies resolved max duty 255 (ignores FAN_PWM=50)",
+          "verified pwm1=255" in r.stdout and "verified pwm2=255" in r.stdout
+          and (chip / "pwm1").read_text().strip() == "255" and (chip / "pwm2").read_text().strip() == "255",
           r.stdout + r.stderr)
     check("fan discovery creates config backup", bool(list(tmp.glob("fan.conf.bak-fan-*"))))
     # generic hwmon (non-f71882fg) is also discovered only when explicitly scanned by discovery
@@ -956,14 +1086,44 @@ def test_shell(bash, tmp):
                        capture_output=True, text=True, env=genv)
     check("fan discovery scans generic hwmon pwm", r.returncode == 0 and "pwm1" in r.stdout
           and "hwmon7" in r.stdout, r.stdout + r.stderr)
-    # apply mode honors explicit manual path
+    # apply mode honors explicit manual path + custom FAN_MODE=FAN_PWM
     mconf = tmp / "manual.conf"
-    mconf.write_text("FAN_PATH=%s\nFAN_PWM=200\nFAN_PWM_CHANNELS=2,1\n" % chip.as_posix())
+    mconf.write_text("FAN_PATH=%s\nFAN_MODE=custom\nFAN_PWM=200\nFAN_PWM_CHANNELS=2,1\n" % chip.as_posix())
     r = subprocess.run([bash, str(FANMAX)], capture_output=True, text=True,
                        env=dict(os.environ, BEE_UNDERVOLT_CONF=mconf.as_posix()))
-    check("fan-max apply manual path selected channels",
+    check("fan-max apply manual path custom mode selected channels",
           r.returncode == 0 and (chip / "pwm1").read_text().strip() == "200"
           and (chip / "pwm2").read_text().strip() == "200", r.stdout + r.stderr)
+    # fan-max normal modes: quiet=217, max=255, custom=clamped raw, invalid->quiet
+    def run_fanmax_conf(text):
+        c = tmp / "fm.conf"
+        c.write_text(text)
+        return subprocess.run([bash, str(FANMAX)], capture_output=True, text=True,
+                              env=dict(os.environ, BEE_UNDERVOLT_CONF=c.as_posix()))
+    r = run_fanmax_conf("FAN_PATH=%s\nFAN_MODE=quiet\nFAN_PWM=50\nFAN_CHANNELS=2\n" % chip.as_posix())
+    check("fan-max quiet mode = 217 (ignores FAN_PWM)",
+          r.returncode == 0 and (chip / "pwm1").read_text().strip() == "217"
+          and (chip / "pwm2").read_text().strip() == "217", r.stderr)
+    r = run_fanmax_conf("FAN_PATH=%s\nFAN_MODE=max\nFAN_PWM=50\nFAN_CHANNELS=2\n" % chip.as_posix())
+    check("fan-max max mode = 255 (full speed)",
+          r.returncode == 0 and (chip / "pwm1").read_text().strip() == "255"
+          and (chip / "pwm2").read_text().strip() == "255", r.stderr)
+    r = run_fanmax_conf("FAN_PATH=%s\nFAN_MODE=custom\nFAN_PWM=128\nFAN_CHANNELS=2\n" % chip.as_posix())
+    check("fan-max custom mode uses FAN_PWM",
+          r.returncode == 0 and (chip / "pwm1").read_text().strip() == "128"
+          and (chip / "pwm2").read_text().strip() == "128", r.stderr)
+    r = run_fanmax_conf("FAN_PATH=%s\nFAN_MODE=custom\nFAN_PWM=999\nFAN_CHANNELS=2\n" % chip.as_posix())
+    check("fan-max custom PWM clamps >255 to 255",
+          r.returncode == 0 and (chip / "pwm1").read_text().strip() == "255"
+          and (chip / "pwm2").read_text().strip() == "255", r.stderr)
+    r = run_fanmax_conf("FAN_PATH=%s\nFAN_MODE=turbo\nFAN_PWM=50\nFAN_CHANNELS=2\n" % chip.as_posix())
+    check("fan-max invalid mode falls back quiet 217 with warning",
+          r.returncode == 0 and (chip / "pwm1").read_text().strip() == "217"
+          and "unknown FAN_MODE" in r.stderr, r.stderr)
+    r = run_fanmax_conf("FAN_PATH=%s\nFAN_MODE=custom\nFAN_PWM=0\nFAN_CHANNELS=2\n" % chip.as_posix())
+    check("fan-max explicit custom 0 allowed with warning",
+          r.returncode == 0 and (chip / "pwm1").read_text().strip() == "0"
+          and "still forces 255" in r.stderr, r.stderr)
     # no controllable fan controller -> clean skip + persisted FAN_PATH=skip
     emptyroot = tmp / "emptysys"
     emptyroot.mkdir()

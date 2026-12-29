@@ -2,8 +2,12 @@
 # UnderVolta fan helper.
 #
 # Default (apply): re-assert the configured fan duty on the configured PWM
-# channels. Reads FAN_PATH / FAN_PWM / FAN_CHANNELS / FAN_PWM_CHANNELS from
-# /etc/v100/undervolt.conf.
+# channels. Reads FAN_PATH / FAN_MODE / FAN_PWM / FAN_CHANNELS /
+# FAN_PWM_CHANNELS from /etc/v100/undervolt.conf.
+#   FAN_MODE=quiet   85% = raw PWM 217 (default)
+#   FAN_MODE=max     100% = raw PWM 255
+#   FAN_MODE=custom  raw FAN_PWM 0..255 (217=85%, 255=100%)
+# Emergency/critical guard paths always force 255 separately.
 #   FAN_PATH=auto     only auto-detects a Fintek F71889A/F71882 (f71882fg)
 #                     controller; other boards cleanly skip (V100 cards have
 #                     no onboard fans).
@@ -32,7 +36,8 @@ usage() {
 Usage: v100-fan-max.sh [apply]
        v100-fan-max.sh --discover [--dry-run] [--no-thermal]
 
-Without arguments: re-assert configured FAN_PWM on configured PWM channels.
+Without arguments: re-assert configured fan duty (FAN_MODE quiet/max/custom,
+FAN_PWM for custom) on configured PWM channels.
 --discover: safely probe PWM/RPM channels, identify GPU-linked fans, persist
             FAN_PATH and FAN_PWM_CHANNELS in /etc/v100/undervolt.conf, and
             verify the configured duty. --dry-run only prints the report.
@@ -52,6 +57,7 @@ while [ $# -gt 0 ]; do
 done
 
 FAN_PATH=auto
+FAN_MODE=quiet
 FAN_PWM=217
 FAN_CHANNELS=3
 FAN_PWM_CHANNELS=""
@@ -61,10 +67,34 @@ if [ -r "$CONF" ]; then
   . "$CONF"
 fi
 
-DUTY=${FAN_PWM:-217}
-case "$DUTY" in ''|*[!0-9]*) DUTY=217 ;; esac
-if [ "$DUTY" -gt 255 ]; then DUTY=255; fi
-if [ "$DUTY" -lt 1 ]; then DUTY=217; fi
+# Resolve normal-operation duty from FAN_MODE / FAN_PWM:
+# quiet=217 (85%, default), max=255 (100%), custom=raw FAN_PWM 0..255.
+# Guard emergency/critical paths always force 255 separately.
+MODE_LC=${FAN_MODE:-quiet}
+MODE_LC=${MODE_LC,,}
+case "$MODE_LC" in
+  quiet) DUTY=217 ;;
+  max) DUTY=255 ;;
+  custom)
+    DUTY=${FAN_PWM:-217}
+    case "$DUTY" in
+      ''|*[!0-9]*) DUTY=217 ;;
+      *)
+        if [ "$DUTY" -gt 255 ]; then DUTY=255; fi
+        ;;
+    esac
+    ;;
+  *)
+    if [ -n "$MODE_LC" ]; then
+      echo "v100-fan-max.sh: warning: unknown FAN_MODE '$FAN_MODE'; using quiet (217/255)" >&2
+    fi
+    MODE_LC=quiet
+    DUTY=217
+    ;;
+esac
+if [ "$MODE_LC" = "custom" ] && [ "$DUTY" = "0" ]; then
+  echo "v100-fan-max.sh: warning: FAN_MODE=custom FAN_PWM=0 leaves chassis fans off in normal operation (guard emergency/critical still forces 255)" >&2
+fi
 CH=${FAN_CHANNELS:-3}
 case "$CH" in ''|*[!0-9]*) CH=3 ;; esac
 if [ "$CH" -lt 1 ] || [ "$CH" -gt 16 ]; then CH=3; fi
@@ -243,7 +273,7 @@ if [ -n "$start_mem" ] && [ "$start_mem" -ge "$MAX_START_MEM" ]; then
 fi
 
 echo "== UnderVolta fan discovery =="
-echo "config: $CONF | sysfs: $SYS_ROOT | duty: ${DUTY}/255"
+echo "config: $CONF | sysfs: $SYS_ROOT | mode: ${MODE_LC} duty: ${DUTY}/255 (emergency: 255/255)"
 
 declare -a CHIP_PATHS=() CHIP_NAMES=()
 declare -A SEEN_CHIPS=()

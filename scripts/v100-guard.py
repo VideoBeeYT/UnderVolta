@@ -335,15 +335,81 @@ def fan_set(duty, tag):
         log("fan: re-asserted %s duty on all channels" % tag)
 
 
-FAN_DUTY = max(0, min(255, _cfg_int("FAN_PWM", 217)))  # 217 = 85% of 255
+QUIET_FAN_PWM = 217  # 85% of 255, default quiet mode
+MAX_FAN_DUTY = 255   # 100%: max mode and always emergency/critical failsafe
+FAN_MODE_VALID = ("quiet", "max", "custom")
+_FAN_MODE_RAW = str(_CFG.get("FAN_MODE", "quiet") or "quiet").strip().lower()
+FAN_MODE_FALLBACK = _FAN_MODE_RAW not in FAN_MODE_VALID
+FAN_MODE = _FAN_MODE_RAW if not FAN_MODE_FALLBACK else "quiet"
+FAN_PWM_CONFIG = str(_CFG.get("FAN_PWM", QUIET_FAN_PWM)).strip()
+MEM_TEMP_FAN_FULL = max(0, MEM_TEMP_SHUTDOWN - 5)
+
+
+def _resolve_fan_duty(mode, raw_pwm):
+    """Resolve normal-operation fan duty from FAN_MODE / FAN_PWM.
+
+    quiet = 217 (85%, default), max = 255 (100%), custom = FAN_PWM 0..255
+    (out-of-range >255 clamps to 255; invalid/negative falls back to 217).
+    Emergency/critical paths bypass this and always call fan_full() -> 255.
+    """
+    m = str(mode or "quiet").strip().lower()
+    if m == "max":
+        return MAX_FAN_DUTY
+    if m == "custom":
+        try:
+            v = int(float(str(raw_pwm).strip()))
+        except Exception:
+            return QUIET_FAN_PWM
+        if v < 0:
+            return QUIET_FAN_PWM
+        return min(MAX_FAN_DUTY, v)
+    return QUIET_FAN_PWM
+
+
+FAN_DUTY = _resolve_fan_duty(FAN_MODE, FAN_PWM_CONFIG)
+
+
+def _fan_mode_summary():
+    txt = "mode=%s normal=%d/255 FAN_PWM=%s emergency=255/255" % (
+        FAN_MODE, FAN_DUTY, FAN_PWM_CONFIG)
+    if FAN_MODE_FALLBACK:
+        txt += " [invalid FAN_MODE=%r -> quiet]" % _FAN_MODE_RAW
+    return txt
 
 
 def fan_full():
-    fan_set(FAN_DUTY, "configured %d/255" % FAN_DUTY)
+    # Emergency / critical thermal / telemetry fail-safe: ALWAYS full speed,
+    # regardless of FAN_MODE or quiet/custom settings.
+    fan_set(MAX_FAN_DUTY, "FULL %d/255 (emergency/critical)" % MAX_FAN_DUTY)
+
+
+_FAN_ZERO_WARNED = False
 
 
 def fan_normal():
-    fan_set(FAN_DUTY, "configured %d/255" % FAN_DUTY)
+    global _FAN_ZERO_WARNED
+    fan_set(FAN_DUTY, "%s %d/255" % (FAN_MODE, FAN_DUTY))
+    if FAN_MODE == "custom" and FAN_DUTY == 0 and not _FAN_ZERO_WARNED:
+        _FAN_ZERO_WARNED = True
+        log("WARNING: FAN_MODE=custom FAN_PWM=0 leaves chassis fans off during normal operation; emergency/critical paths still force 255/255")
+
+
+def fan_should_force_full(gpus):
+    """True if any GPU reached critical core temp (>=TEMP_CRIT) or memory temp >= MEM_TEMP_SHUTDOWN-5."""
+    for g in (gpus or {}).values():
+        if not isinstance(g, dict):
+            continue
+        try:
+            if g.get("temp") is not None and int(float(g["temp"])) >= TEMP_CRIT:
+                return True
+        except Exception:
+            pass
+        try:
+            if g.get("mem_temp") is not None and int(float(g["mem_temp"])) >= MEM_TEMP_FAN_FULL:
+                return True
+        except Exception:
+            pass
+    return False
 
 
 def fan_report():
@@ -775,11 +841,13 @@ def ecc_snapshot(s):
 def write_standby(reason):
     baseline = {"standby": True, "reason": reason, "configured_at": time.time()}
     _fsync_write(BASELINE, __import__("json").dumps(baseline, indent=2))
-    fan_full()
+    fan_normal()
 
 
 def configure():
-    fan_full()
+    # Startup/configure applies the configured normal fan mode (quiet/max/custom),
+    # NOT emergency full speed; emergency/critical paths force 255 separately.
+    fan_normal()
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     # clear stale runtime markers from an earlier boot (tmpfs normally already empty)
     for f in (EMERG_LOCK, READY):
@@ -859,7 +927,7 @@ def configure():
                e["agg_uncorr"], e["vol_corr"], ret_s, ret_d, pending, fan_report()))
     baseline["configured_at"] = time.time()
     _fsync_write(BASELINE, __import__("json").dumps(baseline, indent=2))
-    fan_full()
+    fan_normal()
 
 
 def reset_baseline():
@@ -951,9 +1019,9 @@ def main():
               % (v100_cap, v100_lock, v100s_cap, v100s_lock))
         print("temp shutdown: gpu>=%d C mem>=%d C | ecc_enforce=%s | global sm_clock_lock=%r"
               % (TEMP_SHUTDOWN, MEM_TEMP_SHUTDOWN, ECC_ENFORCE, LOCK_SM_CLOCK))
-        print("fan: %s duty=%d/255 channels=%s | poll=%ds fast_ecc=%dms"
-              % (_fan_status(), FAN_DUTY, ",".join(str(c) for c in _fan_channel_list()),
-                 POLL, ECC_FAST_MS))
+        print("fan: %s %s channels=%s | poll=%ds fast_ecc=%dms"
+              % (_fan_status(), _fan_mode_summary(),
+                 ",".join(str(c) for c in _fan_channel_list()), POLL, ECC_FAST_MS))
         print("smi: %s | state=%s | log=%s" % (SMI, STATE_DIR, LOG))
         print("%6s %8s %10s" % ("temp", "limit", "action"))
         limit = POWER_MAX
@@ -1122,9 +1190,10 @@ def main():
                             log("%s cooled to %d C for %ds -> power limit restored to %d W" % (label, temp, RECOVER_SECS, cap))
                 else:
                     x["cool_since"] = None
-            hot = any((g.get("temp") or 0) >= TEMP_WARM or (g.get("mem_temp") or 0) >= 70 for g in hb["gpus"].values())
-            if hot: fan_full()
-            else: fan_normal()
+            if fan_should_force_full(hb["gpus"]):
+                fan_full()
+            else:
+                fan_normal()
             fails = 0
             write_heartbeat(hb)
             if not ready:

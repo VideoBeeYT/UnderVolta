@@ -13,8 +13,8 @@ permanently modify the card's firmware.
   services first (commands below) or use GRUB rescue mode.
 - **The guard is designed to stop work and stay up:** on a fault it latches
   `/run/v100-guard/emergency.lock`, stops GPU compute, lowers the power cap to
-  100 W, keeps fans at configured duty, writes a snapshot, and does **not**
-  power off the machine.
+  100 W, **forces chassis fans to full speed (100% = raw PWM 255) regardless of
+  `FAN_MODE`**, writes a snapshot, and does **not** power off the machine.
 - Physical hardware faults can still exist independently of UnderVolta. This
   guide helps you recover software state and collect evidence; if a real fault
   repeats on stock firmware, contact the card/server vendor.
@@ -30,7 +30,8 @@ permanently modify the card's firmware.
 | GPU fell off the PCIe bus / Xid 79 / `nvidia-smi` sees no GPU | Driver/GPU communication lost (power, riser, overheating, or hardware) | Shut down, **cold power cycle** (AC off 20-30 s), check PCIe power cables/risers and cooling, boot and run `nvidia-smi`. If it persists on stock, contact vendor |
 | Boot problems / NVIDIA driver fails after install | Boot injector or module block interfering (e.g. `nvidia-modeset`/`nvidia-drm` blocked, bad config) | Boot SSH/tty or GRUB `systemd.unit=rescue.target`, disable the four boot services, remove `/etc/modprobe.d/zz-v100-vfe-undervolt.conf`, reboot |
 | Want to undo everything / revert to stock | Recovery or end of testing | `sudo bee-undervolt uninstall --yes` then `sudo reboot`. Cold power cycle if GPU still unhealthy |
-| Fan control skipped / no controller | V100/V100S cards are passive; auto-detect only handles Fintek F71889A (`f71882fg`) | Not a fault; set `FAN_PATH=skip` or manual path/BIOS fan policy and keep chassis airflow. Does not affect stock-vBIOS recovery |
+| Fan control skipped / no controller | V100/V100S cards are passive; cooling is chassis/motherboard fans. Auto-detect only handles Fintek F71889A (`f71882fg`) | Not a fault; normal default is quiet 85% (`FAN_MODE=quiet`), `max` = 100% (raw PWM 255) for hot cards, `custom` = `FAN_PWM` 0-255. On unsupported boards set `FAN_PATH=skip` or manual path/BIOS fan policy and keep chassis airflow. Does not affect stock-vBIOS recovery |
+| Overheating after recovery / fans too quiet | Normal mode defaults to quiet 85%; hot cards or poor airflow need more | Verify `nvidia-smi` temps/logs; set `sudo bee-undervolt fan max` (100%) or safe custom PWM; emergency/critical guard paths always force 100% regardless of mode. Never lower fans while hot |
 
 ## Step-by-step recovery
 
@@ -194,9 +195,13 @@ Expected:
   no SM 1380 lock, HBM2e ~1107 MHz stock - never apply V100-only clock/HBM
   assumptions to V100S.
 - Fan auto-detect only supports the Fintek F71889A (`f71882fg`) motherboard
-  controller on our test rig; V100/V100S cards have no onboard fans. Boards
-  without it skip fan control cleanly (`FAN_PATH=skip` or manual path); keep
-  chassis cooling working.
+  controller on our test rig; V100/V100S cards have no onboard fans and are
+  cooled by chassis/motherboard fans. Normal fan speed is `FAN_MODE=quiet`
+  (85% = raw PWM 217, default), `max` (100% = raw PWM 255, for cards that
+  overheat), or `custom` (`FAN_PWM` 0-255). The guard's emergency and critical
+  thermal paths always force 100% (255) regardless of mode; never lower fans
+  while GPUs are hot. Boards without a supported controller skip fan control
+  cleanly (`FAN_PATH=skip` or manual path); keep chassis cooling working.
 - UnderVolta undervolting is optional and card-specific. New/unknown cards
   start at the uniform +100 floor; verify, run a 300 s hard soak/calibration,
   and back off on any anomaly. Our rig offsets (GPU0 +200 / GPU1 +200) are for

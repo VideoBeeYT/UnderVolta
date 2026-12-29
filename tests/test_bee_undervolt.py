@@ -1201,5 +1201,447 @@ GPU_NAME_MATCH=V100
                 mod.MODPROBE_BLOCK, mod.need_root, mod.run = old
 
 
+    # ---- fan mode CLI / config helpers ----
+
+    def test_fan_effective_and_plan_pure(self):
+        mod = self.mod
+        self.assertEqual(mod.fan_pwm_percent(217), 85)
+        self.assertEqual(mod.fan_pwm_percent(255), 100)
+        self.assertEqual(mod.fan_pwm_percent(128), 50)
+        self.assertEqual(mod.fan_pwm_percent(0), 0)
+        self.assertEqual(mod.fan_effective({}), ("quiet", 217, []))
+        self.assertEqual(mod.fan_effective({"FAN_MODE": "quiet", "FAN_PWM": "255"}), ("quiet", 217, []))
+        self.assertEqual(mod.fan_effective({"FAN_MODE": "max", "FAN_PWM": "10"}), ("max", 255, []))
+        self.assertEqual(mod.fan_effective({"FAN_MODE": "custom", "FAN_PWM": "128"}), ("custom", 128, []))
+        mode, pwm, notes = mod.fan_effective({"FAN_MODE": "custom", "FAN_PWM": "300"})
+        self.assertEqual((mode, pwm), ("custom", 217))
+        self.assertTrue(any("invalid custom FAN_PWM" in n for n in notes))
+        mode, pwm, notes = mod.fan_effective({"FAN_MODE": "loud"})
+        self.assertEqual((mode, pwm), ("quiet", 217))
+        self.assertTrue(any("invalid FAN_MODE" in n for n in notes))
+
+        p = mod.plan_fan_change("quiet", None, {})
+        self.assertEqual(p["updates"], {"FAN_MODE": "quiet"})
+        self.assertEqual((p["effective_pwm"], p["percent"]), (217, 85))
+        self.assertEqual(p["notes"], [])
+        # quiet/max ignore a valid --pwm with a note, but out-of-range still rejected
+        p = mod.plan_fan_change("quiet", 100, {})
+        self.assertEqual(p["updates"], {"FAN_MODE": "quiet"})
+        self.assertEqual(p["effective_pwm"], 217)
+        self.assertTrue(any("ignoring --pwm 100" in n for n in p["notes"]))
+        p = mod.plan_fan_change("max", 0, {})
+        self.assertEqual(p["updates"], {"FAN_MODE": "max"})
+        self.assertEqual((p["effective_pwm"], p["percent"]), (255, 100))
+        self.assertTrue(any("ignoring --pwm 0" in n for n in p["notes"]))
+        for bad in (300, -1, "abc", True):
+            with self.assertRaises(mod.UndervoltError):
+                mod.plan_fan_change("quiet", bad, {})
+        with self.assertRaises(mod.UndervoltError):
+            mod.plan_fan_change("quiet", 256, {})
+        with self.assertRaises(mod.UndervoltError):
+            mod.plan_fan_change("bogus", None, {})
+        # custom uses --pwm and stores it in FAN_PWM
+        p = mod.plan_fan_change("custom", 128, {})
+        self.assertEqual(p["updates"], {"FAN_MODE": "custom", "FAN_PWM": "128"})
+        self.assertEqual((p["effective_pwm"], p["percent"]), (128, 50))
+        self.assertEqual(p["notes"], [])
+        p = mod.plan_fan_change("custom", 0, {})
+        self.assertEqual(p["updates"], {"FAN_MODE": "custom", "FAN_PWM": "0"})
+        self.assertTrue(any("may stop fans" in n for n in p["notes"]))
+        p = mod.plan_fan_change("custom", 100, {})
+        self.assertTrue(any("low for passively cooled" in n for n in p["notes"]))
+        # custom without --pwm uses valid existing FAN_PWM; missing/invalid fails
+        p = mod.plan_fan_change("custom", None, {"FAN_PWM": "200"})
+        self.assertEqual(p["updates"], {"FAN_MODE": "custom"})
+        self.assertEqual(p["effective_pwm"], 200)
+        self.assertTrue(any("using existing FAN_PWM=200" in n for n in p["notes"]))
+        for cfg in ({}, {"FAN_PWM": ""}, {"FAN_PWM": "300"}, {"FAN_PWM": "abc"}):
+            with self.assertRaises(mod.UndervoltError):
+                mod.plan_fan_change("custom", None, cfg)
+
+    def test_fan_update_conf_text_preserves_keys_and_comments(self):
+        mod = self.mod
+        text = ("# keep this comment\n"
+                "GPU0_BDF=0000:02:00.0\n"
+                "FAN_MODE=quiet\n"
+                "POWER_CAP_W=200\n"
+                "FAN_MODE=quiet\n"
+                "CUSTOM_KEY=abc\n")
+        out = mod.update_conf_text(text, {"FAN_MODE": "custom", "FAN_PWM": "128"})
+        self.assertIn("# keep this comment", out)
+        self.assertIn("GPU0_BDF=0000:02:00.0", out)
+        self.assertIn("POWER_CAP_W=200", out)
+        self.assertIn("CUSTOM_KEY=abc", out)
+        self.assertIn("FAN_MODE=custom", out)
+        self.assertIn("FAN_PWM=128", out)
+        self.assertEqual(out.count("FAN_MODE="), 1)
+        self.assertTrue(out.endswith("\n"))
+        parsed = mod.parse_conf_template(out)
+        self.assertEqual(parsed["FAN_MODE"], "custom")
+        self.assertEqual(parsed["FAN_PWM"], "128")
+        self.assertEqual(parsed["CUSTOM_KEY"], "abc")
+
+    def test_fan_parser_and_help(self):
+        mod = self.mod
+        ap = mod.build_parser()
+        a = ap.parse_args(["fan"])
+        self.assertIs(a.func, mod.cmd_fan)
+        self.assertIsNone(a.mode)
+        self.assertIsNone(a.pwm)
+        self.assertFalse(a.dry_run)
+        a = ap.parse_args(["fan", "custom", "--pwm", "128", "--dry-run"])
+        self.assertEqual((a.mode, a.pwm, a.dry_run), ("custom", 128, True))
+        a = ap.parse_args(["fan", "max"])
+        self.assertEqual(a.mode, "max")
+        with self.assertRaises(SystemExit):
+            ap.parse_args(["fan", "loud"])
+        r = subprocess.run([sys.executable, str(SCRIPT), "fan", "--help"],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for token in ("quiet", "max", "custom", "85%", "100%", "217", "255",
+                      "--pwm", "--dry-run", "fan custom --pwm 128", "fan max"):
+            self.assertIn(token, r.stdout)
+
+    def test_fan_inspect(self):
+        mod = self.mod
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            conf = root / "undervolt.conf"
+            conf.write_text("FAN_MODE=custom\nFAN_PWM=128\nFAN_PATH=auto\nFAN_CHANNELS=3\n"
+                            "FAN_PWM_CHANNELS=1,2\n")
+            old_conf, old_lock = mod.CONF, mod.EMERG_LOCK
+            try:
+                mod.CONF = conf
+                mod.EMERG_LOCK = root / "missing.lock"
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = mod.cmd_fan(types.SimpleNamespace(mode=None, pwm=None, dry_run=False))
+                out = buf.getvalue()
+                self.assertEqual(rc, 0)
+                self.assertIn("== UnderVolta fan ==", out)
+                self.assertIn("mode: custom", out)
+                self.assertIn("effective PWM: 128/255 (50%)", out)
+                self.assertIn("FAN_PATH=auto", out)
+                self.assertIn("FAN_PWM_CHANNELS=1,2", out)
+                self.assertIn("quiet=217/255 (85%", out)
+                self.assertIn("max=255/255 (100%", out)
+                self.assertIn("set: sudo bee-undervolt fan quiet | max | custom --pwm N [--dry-run]", out)
+                # missing config shows quiet default
+                mod.CONF = root / "missing.conf"
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = mod.cmd_fan(types.SimpleNamespace(mode=None, pwm=None, dry_run=False))
+                out = buf.getvalue()
+                self.assertEqual(rc, 0)
+                self.assertIn("config: missing", out)
+                self.assertIn("mode: quiet", out)
+                self.assertIn("effective PWM: 217/255 (85%)", out)
+                # --pwm without mode is rejected
+                buf_err = io.StringIO()
+                with contextlib.redirect_stderr(buf_err):
+                    rc = mod.cmd_fan(types.SimpleNamespace(mode=None, pwm=128, dry_run=False))
+                self.assertEqual(rc, 2)
+                self.assertIn("--pwm requires a mode", buf_err.getvalue())
+            finally:
+                mod.CONF, mod.EMERG_LOCK = old_conf, old_lock
+
+    def test_fan_set_dry_run(self):
+        mod = self.mod
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            conf = root / "undervolt.conf"
+            orig = "FAN_MODE=quiet\nFAN_PWM=200\nPOWER_CAP_W=200\n"
+            conf.write_text(orig)
+            old = (mod.CONF, mod.EMERG_LOCK, mod.need_root)
+            try:
+                mod.CONF = conf
+                mod.EMERG_LOCK = root / "missing.lock"
+                mod.need_root = lambda: (_ for _ in ()).throw(AssertionError("dry-run must not require root"))
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = mod.cmd_fan(types.SimpleNamespace(mode="max", pwm=None, dry_run=True))
+                out = buf.getvalue()
+                self.assertEqual(rc, 0)
+                self.assertIn("fan dry-run: no changes will be made", out)
+                self.assertIn("planned: mode=max effective PWM=255/255 (100%)", out)
+                self.assertIn("would set FAN_MODE=max", out)
+                self.assertIn("dry-run complete; nothing changed", out)
+                self.assertEqual(conf.read_text(), orig)
+                # quiet with --pwm shows ignored note and keeps FAN_PWM unchanged if applied
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = mod.cmd_fan(types.SimpleNamespace(mode="quiet", pwm=250, dry_run=True))
+                self.assertEqual(rc, 0)
+                self.assertIn("note: ignoring --pwm 250", buf.getvalue())
+                self.assertEqual(conf.read_text(), orig)
+            finally:
+                mod.CONF, mod.EMERG_LOCK, mod.need_root = old
+
+    def test_fan_set_success_preserves_keys_and_restarts_guard(self):
+        mod = self.mod
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            conf = root / "undervolt.conf"
+            conf.write_text("# keep this comment\nGPU0_BDF=0000:02:00.0\nPOWER_CAP_W=200\n"
+                            "FAN_MODE=quiet\nFAN_PWM=200\nCUSTOM_KEY=abc\n")
+            script = root / "v100-fan-max.sh"
+            script.write_text("#!/bin/bash\nexit 0\n")
+            old = (mod.CONF, mod.EMERG_LOCK, mod.need_root, mod.run)
+            old_env = os.environ.get("BEE_FAN_SCRIPT")
+            calls = []
+
+            def fake_run(cmd, timeout=20, check=False):
+                calls.append(cmd)
+                if cmd[0] == "bash":
+                    return _ns(0, "applying duty\nPWM 128 verified\n", "")
+                if cmd[:2] == ["systemctl", "is-active"]:
+                    return _ns(0, "active\n", "")
+                if cmd[:2] == ["systemctl", "restart"] and cmd[2] == "v100-dual-health.service":
+                    return _ns(0, "", "")
+                return _ns(0, "", "")
+
+            try:
+                mod.CONF = conf
+                mod.EMERG_LOCK = root / "missing.lock"
+                mod.need_root = lambda: None
+                mod.run = fake_run
+                os.environ["BEE_FAN_SCRIPT"] = str(script)
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = mod.cmd_fan(types.SimpleNamespace(mode="custom", pwm=128, dry_run=False))
+                out = buf.getvalue()
+                self.assertEqual(rc, 0)
+                parsed = mod.parse_conf_template(conf.read_text())
+                self.assertEqual(parsed["FAN_MODE"], "custom")
+                self.assertEqual(parsed["FAN_PWM"], "128")
+                self.assertEqual(parsed["GPU0_BDF"], "0000:02:00.0")
+                self.assertEqual(parsed["POWER_CAP_W"], "200")
+                self.assertEqual(parsed["CUSTOM_KEY"], "abc")
+                self.assertIn("# keep this comment", conf.read_text())
+                self.assertIn("saved mode=custom effective PWM=128/255 (50%)", out)
+                self.assertIn("applied immediately via", out)
+                self.assertIn("restarted v100-dual-health.service", out)
+                self.assertIn("emergency full-fan behavior is unchanged", out)
+                self.assertIn(["bash", str(script)], calls)
+                self.assertIn(["systemctl", "restart", "v100-dual-health.service"], calls)
+                # quiet ignores --pwm and leaves FAN_PWM untouched for later custom use
+                calls.clear()
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = mod.cmd_fan(types.SimpleNamespace(mode="quiet", pwm=255, dry_run=False))
+                out = buf.getvalue()
+                self.assertEqual(rc, 0)
+                parsed = mod.parse_conf_template(conf.read_text())
+                self.assertEqual(parsed["FAN_MODE"], "quiet")
+                self.assertEqual(parsed["FAN_PWM"], "128")
+                self.assertIn("ignoring --pwm 255", out)
+                self.assertNotIn("FAN_PWM=255", conf.read_text())
+                # max sets mode only, effective 100%
+                calls.clear()
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = mod.cmd_fan(types.SimpleNamespace(mode="max", pwm=None, dry_run=False))
+                out = buf.getvalue()
+                self.assertEqual(rc, 0)
+                parsed = mod.parse_conf_template(conf.read_text())
+                self.assertEqual(parsed["FAN_MODE"], "max")
+                self.assertEqual(parsed["FAN_PWM"], "128")
+                self.assertIn("saved mode=max effective PWM=255/255 (100%)", out)
+            finally:
+                mod.CONF, mod.EMERG_LOCK, mod.need_root, mod.run = old
+                if old_env is None:
+                    os.environ.pop("BEE_FAN_SCRIPT", None)
+                else:
+                    os.environ["BEE_FAN_SCRIPT"] = old_env
+
+    def test_fan_set_validation_and_emergency_lock_refusal(self):
+        mod = self.mod
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            conf = root / "undervolt.conf"
+            orig = "FAN_MODE=quiet\nFAN_PWM=200\n"
+            conf.write_text(orig)
+            old = (mod.CONF, mod.EMERG_LOCK, mod.need_root, mod.run)
+            calls = []
+            try:
+                mod.CONF = conf
+                mod.EMERG_LOCK = root / "missing.lock"
+                mod.need_root = lambda: None
+                mod.run = lambda cmd, timeout=20, check=False: calls.append(cmd) or _ns(0, "", "")
+                for args in (types.SimpleNamespace(mode="bogus", pwm=None, dry_run=False),
+                             types.SimpleNamespace(mode="quiet", pwm=300, dry_run=False),
+                             types.SimpleNamespace(mode="custom", pwm=-1, dry_run=False),
+                             types.SimpleNamespace(mode="custom", pwm=None, dry_run=False)):
+                    if args.mode == "custom" and args.pwm is None:
+                        conf.write_text("FAN_MODE=quiet\n")
+                    buf_err = io.StringIO()
+                    with contextlib.redirect_stderr(buf_err):
+                        rc = mod.cmd_fan(args)
+                    self.assertEqual(rc, 2, args)
+                    self.assertIn("fan: error:", buf_err.getvalue())
+                conf.write_text(orig)
+                # config missing -> rc 2, no changes
+                mod.CONF = root / "missing.conf"
+                buf_err = io.StringIO()
+                with contextlib.redirect_stderr(buf_err):
+                    rc = mod.cmd_fan(types.SimpleNamespace(mode="max", pwm=None, dry_run=False))
+                self.assertEqual(rc, 2)
+                self.assertIn("config missing", buf_err.getvalue())
+                # emergency lock -> refuse even max; config unchanged, no fan script run
+                mod.CONF = conf
+                lock = root / "emergency.lock"
+                lock.write_text("fault\n")
+                mod.EMERG_LOCK = lock
+                buf_err = io.StringIO()
+                with contextlib.redirect_stderr(buf_err):
+                    rc = mod.cmd_fan(types.SimpleNamespace(mode="max", pwm=None, dry_run=False))
+                self.assertEqual(rc, 2)
+                self.assertEqual(conf.read_text(), orig)
+                self.assertIn("emergency lock present", buf_err.getvalue())
+                self.assertIn("full duty", buf_err.getvalue())
+                self.assertIn("emergency-clear", buf_err.getvalue())
+                self.assertEqual(calls, [])
+                # dry-run under lock is allowed and notes the refusal
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = mod.cmd_fan(types.SimpleNamespace(mode="max", pwm=None, dry_run=True))
+                self.assertEqual(rc, 0)
+                self.assertIn("emergency lock present", buf.getvalue())
+            finally:
+                mod.CONF, mod.EMERG_LOCK, mod.need_root, mod.run = old
+
+    def test_fan_set_script_missing_failure_and_guard_states(self):
+        mod = self.mod
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            conf = root / "undervolt.conf"
+            orig = "FAN_MODE=quiet\nFAN_PWM=200\n"
+            script = root / "v100-fan-max.sh"
+            script.write_text("#!/bin/bash\nexit 0\n")
+            old = (mod.CONF, mod.EMERG_LOCK, mod.need_root, mod.run)
+            old_env = os.environ.get("BEE_FAN_SCRIPT")
+            try:
+                mod.CONF = conf
+                mod.EMERG_LOCK = root / "missing.lock"
+                mod.need_root = lambda: None
+                # script failure: config saved, rc 2, manual next step
+                conf.write_text(orig)
+                mod.run = lambda cmd, timeout=20, check=False: _ns(1, "", "boom")
+                os.environ["BEE_FAN_SCRIPT"] = str(script)
+                buf = io.StringIO()
+                buf_err = io.StringIO()
+                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf_err):
+                    rc = mod.cmd_fan(types.SimpleNamespace(mode="quiet", pwm=None, dry_run=False))
+                self.assertEqual(rc, 2)
+                self.assertEqual(mod.parse_conf_template(conf.read_text())["FAN_MODE"], "quiet")
+                self.assertIn("failed rc=1", buf_err.getvalue())
+                self.assertIn("setting is saved", buf_err.getvalue())
+                # script missing: config saved, rc 0 with next-step explanation
+                conf.write_text(orig)
+                os.environ["BEE_FAN_SCRIPT"] = str(root / "no-such-fan-script.sh")
+                calls = []
+                mod.run = lambda cmd, timeout=20, check=False: calls.append(cmd) or _ns(0, "", "")
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = mod.cmd_fan(types.SimpleNamespace(mode="max", pwm=None, dry_run=False))
+                out = buf.getvalue()
+                self.assertEqual(rc, 0)
+                self.assertEqual(calls, [])
+                self.assertEqual(mod.parse_conf_template(conf.read_text())["FAN_MODE"], "max")
+                self.assertIn("fan helper script not found", out)
+                self.assertIn("NOT applied yet", out)
+                self.assertIn("/usr/local/libexec/v100-fan-max.sh", out)
+                # guard restart failure -> rc 2 with manual restart hint
+                conf.write_text(orig)
+                os.environ["BEE_FAN_SCRIPT"] = str(script)
+                calls = []
+
+                def fake_run_restart_fail(cmd, timeout=20, check=False):
+                    calls.append(cmd)
+                    if cmd[0] == "bash":
+                        return _ns(0, "applied\n", "")
+                    if cmd[:2] == ["systemctl", "is-active"]:
+                        return _ns(0, "active\n", "")
+                    if cmd[:2] == ["systemctl", "restart"]:
+                        return _ns(1, "", "restart denied")
+                    return _ns(0, "", "")
+
+                mod.run = fake_run_restart_fail
+                buf = io.StringIO()
+                buf_err = io.StringIO()
+                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf_err):
+                    rc = mod.cmd_fan(types.SimpleNamespace(mode="max", pwm=None, dry_run=False))
+                self.assertEqual(rc, 2)
+                self.assertEqual(mod.parse_conf_template(conf.read_text())["FAN_MODE"], "max")
+                self.assertIn("could not restart v100-dual-health.service", buf_err.getvalue())
+                self.assertIn("systemctl restart v100-dual-health.service", buf_err.getvalue())
+                # guard inactive -> rc 0, explains next start/boot
+                conf.write_text(orig)
+                calls.clear()
+
+                def fake_run_inactive(cmd, timeout=20, check=False):
+                    calls.append(cmd)
+                    if cmd[0] == "bash":
+                        return _ns(0, "applied\n", "")
+                    if cmd[:2] == ["systemctl", "is-active"]:
+                        return _ns(3, "inactive\n", "")
+                    return _ns(0, "", "")
+
+                mod.run = fake_run_inactive
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = mod.cmd_fan(types.SimpleNamespace(mode="max", pwm=None, dry_run=False))
+                self.assertEqual(rc, 0)
+                self.assertIn("v100-dual-health.service is not active", buf.getvalue())
+                self.assertFalse(any(c[:2] == ["systemctl", "restart"] for c in calls))
+            finally:
+                mod.CONF, mod.EMERG_LOCK, mod.need_root, mod.run = old
+                if old_env is None:
+                    os.environ.pop("BEE_FAN_SCRIPT", None)
+                else:
+                    os.environ["BEE_FAN_SCRIPT"] = old_env
+
+    def test_status_fan_mode_line_and_render_default(self):
+        mod = self.mod
+        # render_conf injects FAN_MODE=quiet default and preserves custom value
+        lines = mod.parse_conf_template("FAN_MODE=max\nPOWER_CAP_W=200\n")
+        out = mod.parse_conf_template(mod.render_conf(lines, 1, "2026-01-01T00:00:00Z"))
+        self.assertEqual(out["FAN_MODE"], "max")
+        lines = mod.parse_conf_template("POWER_CAP_W=200\n")
+        out = mod.parse_conf_template(mod.render_conf(lines, 1, "2026-01-01T00:00:00Z"))
+        self.assertEqual(out["FAN_MODE"], "quiet")
+        self.assertEqual(out["FAN_PWM"], "217")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            conf = root / "undervolt.conf"
+            conf.write_text("FAN_MODE=custom\nFAN_PWM=128\nFAN_PATH=auto\nPOWER_CAP_W=200\n")
+            old = (mod.CONF, mod.EMERG_LOCK, mod.HEARTBEAT, mod.STOCK_HASHES,
+                   mod.systemd_active, mod.collect_gpus)
+            try:
+                mod.CONF = conf
+                mod.EMERG_LOCK = root / "missing.lock"
+                mod.HEARTBEAT = root / "missing-hb.json"
+                mod.STOCK_HASHES = root / "missing-hashes.json"
+                mod.systemd_active = lambda u: False
+                mod.collect_gpus = lambda: []
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    mod.cmd_status(types.SimpleNamespace())
+                status = buf.getvalue()
+                self.assertIn("fan mode:", status)
+                self.assertIn("custom -> effective PWM 128/255 (50%)", status)
+                self.assertIn("FAN_MODE:", status)
+                self.assertIn("FAN_PATH:", status)
+                # quiet ignores FAN_PWM=255 in status summary
+                conf.write_text("FAN_MODE=quiet\nFAN_PWM=255\n")
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    mod.cmd_status(types.SimpleNamespace())
+                self.assertIn("quiet -> effective PWM 217/255 (85%)", buf.getvalue())
+            finally:
+                (mod.CONF, mod.EMERG_LOCK, mod.HEARTBEAT, mod.STOCK_HASHES,
+                 mod.systemd_active, mod.collect_gpus) = old
+
+
 if __name__ == "__main__":
     unittest.main()

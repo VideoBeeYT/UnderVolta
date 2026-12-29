@@ -50,7 +50,7 @@ CONF_ORDER = [
     "GPU2_BDF", "GPU2_PAYLOAD", "GPU2_OFFSET", "GPU2_MODEL",
     "GPU3_BDF", "GPU3_PAYLOAD", "GPU3_OFFSET", "GPU3_MODEL",
     "POWER_CAP_W", "POWER_SAFE_W", "ECC_ENFORCE", "SM_CLOCK_LOCK",
-    "FAN_PATH", "FAN_PWM", "FAN_CHANNELS", "TEMP_WARM_C", "TEMP_HOT_C", "TEMP_CRIT_C",
+    "FAN_MODE", "FAN_PATH", "FAN_PWM", "FAN_CHANNELS", "TEMP_WARM_C", "TEMP_HOT_C", "TEMP_CRIT_C",
     "TEMP_SHUTDOWN_C", "MEM_TEMP_SHUTDOWN_C", "TEMP_RECOVER_C", "POLL_SECONDS",
     "ECC_FAST_MS", "GPU_NAME_MATCH", "GPU_COUNT", "GPU_MODELS", "STOP_UNITS", "NVIDIA_SMI",
 ]
@@ -59,10 +59,15 @@ CONF_DEFAULTS = {
     "POWER_SAFE_W": "100",
     "ECC_ENFORCE": "1",
     "SM_CLOCK_LOCK": "1380,1380",
+    "FAN_MODE": "quiet",
     "FAN_PATH": "auto",
     "FAN_PWM": "217",
     "GPU_NAME_MATCH": "V100",
 }
+FAN_MODES = ("quiet", "max", "custom")
+FAN_QUIET_PWM = 217
+FAN_MAX_PWM = 255
+FAN_SCRIPT_DEFAULT = "/usr/local/libexec/v100-fan-max.sh"
 DEFAULT_GPU0_OFFSET = 100
 DEFAULT_GPU1_OFFSET = 100
 SUPPORTED_MODELS = ("V100", "V100S")
@@ -117,6 +122,126 @@ def load_conf():
         return parse_conf_template(CONF.read_text())
     except OSError:
         return {}
+
+
+def update_conf_text(text, updates):
+    """Update/add keys in conf text while preserving comments, order and other keys."""
+    lines = text.splitlines()
+    seen = set()
+    out = []
+    for raw in lines:
+        stripped = raw.lstrip()
+        if stripped and not stripped.startswith("#") and "=" in raw:
+            key = raw.split("=", 1)[0].strip()
+            if key in updates:
+                if key not in seen:
+                    out.append("%s=%s" % (key, updates[key]))
+                    seen.add(key)
+                continue
+        out.append(raw)
+    for key, value in updates.items():
+        if key not in seen:
+            out.append("%s=%s" % (key, value))
+    return "\n".join(out) + "\n"
+
+
+def fan_pwm_percent(pwm):
+    return int(round(float(pwm) * 100.0 / 255.0))
+
+
+def fan_effective(cfg):
+    """Return (mode, effective_pwm, notes) for config keys FAN_MODE / FAN_PWM.
+
+    quiet = 217/255 (85%, default), max = 255/255 (100%), custom = FAN_PWM
+    (0..255). quiet/max ignore FAN_PWM. Invalid/missing FAN_MODE falls back to
+    quiet; invalid custom FAN_PWM falls back to 217 with a note.
+    """
+    raw_mode = str((cfg or {}).get("FAN_MODE", "quiet") or "quiet").strip().lower()
+    notes = []
+    if raw_mode not in FAN_MODES:
+        notes.append("invalid FAN_MODE %r; using quiet (85%%)" % (cfg or {}).get("FAN_MODE"))
+        raw_mode = "quiet"
+    if raw_mode == "quiet":
+        return raw_mode, FAN_QUIET_PWM, notes
+    if raw_mode == "max":
+        return raw_mode, FAN_MAX_PWM, notes
+    raw_pwm = (cfg or {}).get("FAN_PWM", "")
+    try:
+        pwm = int(str(raw_pwm).strip(), 10)
+    except (TypeError, ValueError):
+        pwm = None
+    if pwm is None or pwm < 0 or pwm > 255:
+        notes.append("invalid custom FAN_PWM %r; falling back to 217/255 (85%%)" % (raw_pwm,))
+        pwm = FAN_QUIET_PWM
+    return raw_mode, pwm, notes
+
+
+def parse_fan_pwm_value(value, label="--pwm"):
+    if isinstance(value, bool):
+        raise UndervoltError("%s must be an integer 0..255 (got %r)" % (label, value))
+    try:
+        pwm = int(str(value).strip(), 10)
+    except (TypeError, ValueError):
+        raise UndervoltError("%s must be an integer 0..255 (got %r)" % (label, value))
+    if pwm < 0 or pwm > 255:
+        raise UndervoltError("%s must be 0..255 (got %d)" % (label, pwm))
+    return pwm
+
+
+def plan_fan_change(mode, pwm_arg=None, cfg=None):
+    """Validate a fan mode change and return updates + effective PWM information."""
+    cfg = cfg or {}
+    m = str(mode or "").strip().lower()
+    if m not in FAN_MODES:
+        raise UndervoltError("fan mode must be quiet, max or custom (got %r)" % (mode,))
+    pwm_val = parse_fan_pwm_value(pwm_arg) if pwm_arg is not None else None
+    notes = []
+    updates = {"FAN_MODE": m}
+    if m == "quiet":
+        eff = FAN_QUIET_PWM
+        if pwm_val is not None:
+            notes.append("ignoring --pwm %d: quiet mode uses fixed PWM %d/255 (%d%%)"
+                         % (pwm_val, eff, fan_pwm_percent(eff)))
+    elif m == "max":
+        eff = FAN_MAX_PWM
+        if pwm_val is not None:
+            notes.append("ignoring --pwm %d: max mode uses fixed PWM %d/255 (100%%)" % (pwm_val, eff))
+    else:
+        if pwm_val is not None:
+            eff = pwm_val
+            updates["FAN_PWM"] = str(eff)
+        else:
+            raw = cfg.get("FAN_PWM", None)
+            if raw is None or str(raw).strip() == "":
+                raise UndervoltError("custom fan mode requires --pwm N (0..255) or a valid FAN_PWM in the config")
+            eff = parse_fan_pwm_value(raw, "FAN_PWM")
+            notes.append("using existing FAN_PWM=%d from config" % eff)
+        if eff == 0:
+            notes.append("warning: custom PWM 0 may stop fans on some controllers; V100 cards are "
+                         "passively cooled and need airflow")
+        elif eff < 128:
+            notes.append("warning: custom PWM %d/255 (%d%%) is low for passively cooled V100 cards; "
+                         "watch temperatures and use max if a card overheats" % (eff, fan_pwm_percent(eff)))
+    return {
+        "mode": m, "effective_pwm": eff, "percent": fan_pwm_percent(eff),
+        "updates": updates, "notes": notes,
+    }
+
+
+def find_fan_script():
+    override = os.environ.get("BEE_FAN_SCRIPT", "").strip()
+    if override:
+        p = Path(override)
+        return p if p.is_file() else None
+    candidates = [
+        Path(FAN_SCRIPT_DEFAULT),
+        Path(__file__).resolve().parent / "v100-fan-max.sh",
+        Path(__file__).resolve().parent.parent / "scripts" / "v100-fan-max.sh",
+    ]
+    for p in candidates:
+        if p.is_file():
+            return p
+    return None
 
 
 def write_atomic(path, text):
@@ -1023,9 +1148,15 @@ def cmd_status(args):
                 key = "GPU%d_%s" % (i, suffix)
                 if key in cfg:
                     print("  %-16s %s" % (key + ":", cfg[key]))
-        for key in ("GPU_MODELS", "POWER_CAP_W", "SM_CLOCK_LOCK", "FAN_PWM", "ECC_ENFORCE"):
+        for key in ("GPU_MODELS", "POWER_CAP_W", "SM_CLOCK_LOCK", "FAN_MODE", "FAN_PATH",
+                    "FAN_PWM", "FAN_CHANNELS", "ECC_ENFORCE"):
             if key in cfg:
                 print("  %-16s %s" % (key + ":", cfg[key]))
+        fan_mode, fan_pwm, fan_notes = fan_effective(cfg)
+        print("  %-16s %s -> effective PWM %d/255 (%d%%)"
+              % ("fan mode:", fan_mode, fan_pwm, fan_pwm_percent(fan_pwm)))
+        for note in fan_notes:
+            print("  %-16s %s" % ("fan note:", note))
     print("\nservices:")
     for u in ("v100-vfe-undervolt.service", "v100-dual-protection.service",
               "v100-dual-health.service", "v100-deadman.timer"):
@@ -2109,6 +2240,126 @@ def cmd_uninstall(args):
     return 0
 
 
+def cmd_fan(args):
+    mode = getattr(args, "mode", None)
+    pwm_arg = getattr(args, "pwm", None)
+    dry_run = bool(getattr(args, "dry_run", False))
+    cfg = load_conf()
+    if mode is None:
+        if pwm_arg is not None:
+            print("fan: error: --pwm requires a mode (use: bee-undervolt fan custom --pwm N)",
+                  file=sys.stderr)
+            return 2
+        print("== UnderVolta fan ==")
+        if not cfg:
+            print("config: missing (%s) - showing defaults" % CONF)
+        else:
+            print("config: %s" % CONF)
+        fan_mode, fan_pwm, fan_notes = fan_effective(cfg)
+        print("mode: %s" % fan_mode)
+        print("effective PWM: %d/255 (%d%%)" % (fan_pwm, fan_pwm_percent(fan_pwm)))
+        print("FAN_MODE=%s" % cfg.get("FAN_MODE", "(missing; default quiet)"))
+        print("FAN_PWM=%s%s" % (cfg.get("FAN_PWM", "(missing; default 217)"),
+                                " (used only in custom mode)" if fan_mode != "custom" else ""))
+        print("FAN_PATH=%s" % cfg.get("FAN_PATH", "(missing; default auto)"))
+        if cfg.get("FAN_PWM_CHANNELS"):
+            print("FAN_PWM_CHANNELS=%s" % cfg["FAN_PWM_CHANNELS"])
+        print("FAN_CHANNELS=%s" % cfg.get("FAN_CHANNELS", "(missing; default 3)"))
+        for note in fan_notes:
+            print("note: %s" % note)
+        print("modes: quiet=217/255 (85%, default) | max=255/255 (100%, for cards that overheat) | "
+              "custom=FAN_PWM/--pwm 0..255")
+        print("set: sudo bee-undervolt fan quiet | max | custom --pwm N [--dry-run]")
+        if EMERG_LOCK.exists():
+            print("GUARD: emergency lock present - fans are held at emergency full duty; "
+                  "fan changes are refused until it is cleared (sudo bee-undervolt emergency-clear).")
+        return 0
+    try:
+        plan = plan_fan_change(mode, pwm_arg, cfg)
+    except UndervoltError as e:
+        print("fan: error: %s" % e, file=sys.stderr)
+        return 2
+    if dry_run:
+        cur_mode, cur_pwm, _ = fan_effective(cfg)
+        print("fan dry-run: no changes will be made")
+        print("  config: %s" % CONF)
+        print("  current: mode=%s effective PWM=%d/255 (%d%%)" % (cur_mode, cur_pwm, fan_pwm_percent(cur_pwm)))
+        print("  planned: mode=%s effective PWM=%d/255 (%d%%)"
+              % (plan["mode"], plan["effective_pwm"], plan["percent"]))
+        for k, v in plan["updates"].items():
+            print("  would set %s=%s" % (k, v))
+        for note in plan["notes"]:
+            print("  note: %s" % note)
+        if EMERG_LOCK.exists():
+            print("  WARNING: emergency lock present; a real fan change would be refused until cleared")
+        script = find_fan_script()
+        print("  would apply via %s and restart v100-dual-health.service if active" % (script or FAN_SCRIPT_DEFAULT))
+        print("  dry-run complete; nothing changed")
+        return 0
+    need_root()
+    if EMERG_LOCK.exists():
+        print("fan: guard emergency lock present (%s); fans stay at emergency full duty and fan "
+              "changes are refused. Inspect logs/ECC, then run 'sudo bee-undervolt emergency-clear' "
+              "(or 'sudo bee-undervolt uninstall --yes' + reboot to revert to stock)." % EMERG_LOCK,
+              file=sys.stderr)
+        return 2
+    if not cfg:
+        print("fan: config missing (%s); run 'sudo ./install.sh' first" % CONF, file=sys.stderr)
+        return 2
+    try:
+        old_text = CONF.read_text()
+    except OSError as e:
+        print("fan: cannot read %s: %s" % (CONF, e), file=sys.stderr)
+        return 2
+    new_text = update_conf_text(old_text, plan["updates"])
+    try:
+        write_atomic(CONF, new_text)
+    except OSError as e:
+        print("fan: cannot write %s: %s" % (CONF, e), file=sys.stderr)
+        return 2
+    print("fan: saved mode=%s effective PWM=%d/255 (%d%%) in %s"
+          % (plan["mode"], plan["effective_pwm"], plan["percent"], CONF))
+    for k, v in plan["updates"].items():
+        print("  %s=%s" % (k, v))
+    for note in plan["notes"]:
+        print("  note: %s" % note)
+    rc = 0
+    script = find_fan_script()
+    if script is None:
+        print("fan: fan helper script not found (%s); setting is saved but NOT applied yet." % FAN_SCRIPT_DEFAULT)
+        print("fan: next step: run 'sudo %s' after installing, or restart "
+              "v100-dual-health.service / reboot." % FAN_SCRIPT_DEFAULT)
+    else:
+        p = run(["bash", str(script)], timeout=45)
+        if p.returncode != 0:
+            detail = (p.stderr or p.stdout or "").strip()
+            print("fan: WARNING: fan helper %s failed rc=%s: %s"
+                  % (script, p.returncode, detail[-300:]), file=sys.stderr)
+            print("fan: setting is saved in %s; check FAN_PATH/permissions and run "
+                  "'sudo %s' manually." % (CONF, script), file=sys.stderr)
+            rc = 2
+        else:
+            print("fan: applied immediately via %s" % script)
+            out_lines = [ln for ln in p.stdout.strip().splitlines() if ln.strip()]
+            for ln in out_lines[-3:]:
+                print("fan:   %s" % ln)
+            if systemd_active("v100-dual-health.service"):
+                rp = run(["systemctl", "restart", "v100-dual-health.service"], timeout=30)
+                if rp.returncode != 0:
+                    print("fan: WARNING: could not restart v100-dual-health.service (%s); run "
+                          "'sudo systemctl restart v100-dual-health.service' manually so the guard "
+                          "reloads the fan setting." % (rp.stderr or rp.stdout or "").strip(),
+                          file=sys.stderr)
+                    rc = 2
+                else:
+                    print("fan: restarted v100-dual-health.service so the guard reloads FAN_MODE/FAN_PWM")
+            else:
+                print("fan: v100-dual-health.service is not active; setting saved and PWM applied now; "
+                      "guard will use it when started/rebooted.")
+    print("fan: emergency full-fan behavior is unchanged (guard always forces full fans on an emergency latch).")
+    return rc
+
+
 def cmd_persist(args):
     need_root()
     if EMERG_LOCK.exists():
@@ -2207,6 +2458,28 @@ def build_parser():
                         help="your own full vBIOS dump for GPU%d (default auto-detect %s)"
                         % (i, DUMP_AUTODETECT_FMT % i))
     pc.set_defaults(func=cmd_calibrate)
+    pf = sub.add_parser(
+        "fan",
+        help="show or set fan mode: quiet (85%%, default), max (100%%), or custom --pwm 0..255",
+        description="Show or set fan behavior. quiet=217/255 (85%, default quiet mode), "
+                    "max=255/255 (100%, for cards that overheat), custom=raw FAN_PWM/--pwm 0..255. "
+                    "quiet/max ignore FAN_PWM. Changes are written atomically to /etc/v100/undervolt.conf, "
+                    "applied immediately via v100-fan-max.sh (when present), and the guard is restarted "
+                    "to load the new setting. Emergency full-fan behavior is never weakened.",
+        epilog="Examples:\n"
+               "  sudo bee-undervolt fan                 # inspect current fan mode/effective PWM\n"
+               "  sudo bee-undervolt fan quiet           # 85% quiet default (217/255)\n"
+               "  sudo bee-undervolt fan max             # 100% full speed (255/255) for hot cards\n"
+               "  sudo bee-undervolt fan custom --pwm 128\n"
+               "  sudo bee-undervolt fan max --dry-run   # preview without changing anything",
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    pf.add_argument("mode", nargs="?", choices=FAN_MODES, default=None,
+                    help="quiet=85%% (217/255, default), max=100%% (255/255), custom=FAN_PWM/--pwm")
+    pf.add_argument("--pwm", type=int, default=None,
+                    help="custom raw PWM 0..255 (217=85%%, 255=100%%); ignored for quiet/max")
+    pf.add_argument("--dry-run", action="store_true",
+                    help="show what would change without writing config or touching fans")
+    pf.set_defaults(func=cmd_fan)
     sub.add_parser("persist", help="enable the 4 boot units after a successful try-before-boot install").set_defaults(func=cmd_persist)
     sub.add_parser("emergency-clear", help="clear guard emergency lock + restore power cap").set_defaults(func=cmd_emergency_clear)
     pu = sub.add_parser("uninstall", help="disable boot injection/guard services")

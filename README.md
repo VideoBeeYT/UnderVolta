@@ -138,7 +138,7 @@ cd UnderVolta
 sudo ./install.sh --gpu0-dump /etc/v100/gpu0_vbios_backup.rom --gpu1-dump /etc/v100/gpu1_vbios_backup.rom
 ```
 
-If backups are at `/etc/v100/gpu0_vbios_backup.rom` and `gpu1_vbios_backup.rom`, plain `sudo ./install.sh` auto-detects them (up to `gpu3_...`). Add `--fan-discover` to map fans during install. Unknown/mismatched vBIOS fails closed before any change; no payload is ever reused across firmware. On a V100S use its own dump; V100S support is untested on our rig, so treat its offsets as experimental and soak 300 s before persisting.
+If backups are at `/etc/v100/gpu0_vbios_backup.rom` and `gpu1_vbios_backup.rom`, plain `sudo ./install.sh` auto-detects them (up to `gpu3_...`). Add `--fan-discover` to map fans during install, and choose normal fan speed with `--fan-mode quiet|max|custom` (`--fan-pwm N` for custom raw PWM 0-255; default is quiet 85%). Unknown/mismatched vBIOS fails closed before any change; no payload is ever reused across firmware. On a V100S use its own dump; V100S support is untested on our rig, so treat its offsets as experimental and soak 300 s before persisting.
 
 ### 3. Or let smart calibration pick offsets automatically
 
@@ -192,6 +192,10 @@ sudo bee-undervolt verify
 sudo bee-undervolt stress --hard --seconds 300
 sudo bee-undervolt calibrate
 sudo bee-undervolt apply
+sudo bee-undervolt fan           # show current mode/effective PWM
+sudo bee-undervolt fan quiet     # 85% quiet default (raw PWM 217)
+sudo bee-undervolt fan max       # 100% full speed for hot cards (PWM 255)
+sudo bee-undervolt fan custom --pwm 230
 sudo bee-undervolt persist
 sudo bee-undervolt emergency-clear
 sudo bee-undervolt uninstall --yes
@@ -199,11 +203,12 @@ sudo bee-undervolt uninstall --yes
 
 | Command | Purpose |
 | --- | --- |
-| `status` | GPU, vBIOS, power, ECC, services, guard heartbeat, emergency lock |
+| `status` | GPU, vBIOS, power, ECC, services, guard heartbeat, emergency lock, fan mode/effective PWM |
 | `verify` | Compare TC/FP64/HBM hashes with the saved stock reference (save while stock with `--save-stock`) |
 | `stress` | Hard 6-phase stress test with ECC/Xid/temperature/memory checks + final `verify` (refuses if an emergency latch is active) |
 | `calibrate` | Smart per-GPU offset search from uniform +100 floor: +50 steps, 15 s screening probes, plateau/fault stop, 50 backoff (one full step) on every stop, 300 s decisive final soak default (`--soak-seconds`, `--max-offset` default 250/max 500, `--dry-run`, `--help`) |
 | `apply` | Apply the RAM override now (starts guard transiently; does not enable boot persistence) |
+| `fan` | Show or set normal fan mode: `quiet` 85% default (PWM 217), `max` 100% (PWM 255) for hot cards, or `custom --pwm N` (0-255); `--dry-run` previews; emergency/critical paths always force 100% |
 | `persist` | Enable the four boot units after validation (`install.sh --persist` also does this after success) |
 | `emergency-clear` | Clear guard latch, restore power cap, refresh guard baseline via `v100-dual-protection.service` reconfigure, restart guard + deadman |
 | `uninstall` | Disable boot services; reboot restores stock |
@@ -215,7 +220,7 @@ Also `autoconfig` (used by the installer). Useful flags: `verify --save-stock` (
 `bee-undervolt persist` (or `install.sh --persist`) enables four systemd units at boot:
 
 - `v100-vfe-undervolt.service`: injects the configured payloads before the NVIDIA adapters initialize.
-- `v100-dual-protection.service`: persistence on, ECC on, 200 W cap, SM clock lock `1380,1380`, fan duty (default 85%, PWM 217) when a supported fan controller is found.
+- `v100-dual-protection.service`: persistence on, ECC on, 200 W cap, SM clock lock `1380,1380`, normal fan duty from `FAN_MODE` (default `quiet` = 85%, raw PWM 217; `max` = 100%, raw PWM 255; `custom` = `FAN_PWM` 0-255) when a supported fan controller is found.
 - `v100-dual-health.service`: guard daemon. On new ECC errors, a new retired/pending page, new `NVRM: Xid`, ECC-mode change, telemetry failure, GPU temp >= 79 C, or memory temp >= 80 C it latches `/run/v100-guard/emergency.lock`, stops GPU compute, drops the cap to 100 W, saves a snapshot, and stays up (no auto poweroff). At 65/70/75 C it caps power at 130/115/95 W until cooled; the 65 C warm tier restores 200 W after ~120 s below 60 C.
 - `v100-deadman.timer`: every 5 s, invokes the emergency path if the guard is running or failed but its heartbeat is older than 60 s. Skips only when the guard was intentionally stopped.
 
@@ -231,7 +236,22 @@ our full 300 s stress was clean.
 
 ![Boot guard and deadman flow](assets/guard-flow.png)
 
-**Fan control:** V100 and V100S cards are passive and have **no onboard fans**. Cooling comes from chassis/radiator fans on the motherboard. UnderVolta's fan auto-detect targets the Fintek F71889A (`f71882fg`) controller as on our test box; other boards may differ. Run `sudo /usr/local/libexec/v100-fan-max.sh --discover` to map PWM channels to RPM sensors, correlate which fans cool the GPUs, and persist `FAN_PATH` / `FAN_PWM_CHANNELS` (`--dry-run` to inspect, `--no-thermal` to skip GPU warmup). On boards without controllable fans it persists `FAN_PATH=skip` cleanly and warns; set `FAN_PATH` manually or `FAN_PATH=skip` in `/etc/v100/undervolt.conf`.
+**Fan control:** V100 and V100S cards are passive and have **no onboard fans**. Cooling comes from **chassis/motherboard fans**; UnderVolta's auto-detect targets the Fintek F71889A (`f71882fg`) controller as on our test box, and other boards may differ. Choose normal fan speed with `FAN_MODE` in `/etc/v100/undervolt.conf` or the CLI/installer:
+
+- `quiet` (default): 85% = raw PWM 217. Quietest comfortable baseline for normal cards.
+- `max`: 100% = raw PWM 255. Recommended if your cards run hot or you stress/benchmark heavily.
+- `custom`: uses raw `FAN_PWM` 0-255 (217=85%, 255=100%); `custom` + PWM 0 is allowed but not recommended because normal-operation fans stop.
+
+```bash
+sudo ./install.sh --fan-mode quiet      # default 85%
+sudo ./install.sh --fan-mode max        # 100% for hot cards
+sudo ./install.sh --fan-mode custom --fan-pwm 230
+sudo bee-undervolt fan max              # change now (writes config, applies, restarts guard)
+sudo bee-undervolt fan custom --pwm 230
+sudo bee-undervolt fan                  # inspect current mode/effective PWM
+```
+
+**Safety:** emergency and critical thermal guard paths always force **100% fans (raw PWM 255)** regardless of `FAN_MODE`, and the default stays quiet 85%. Never lower fans while GPUs are hot; if cards overheat choose `max` (or a safe custom value) and verify `nvidia-smi` temperatures and `/var/log/v100-guard.log`. Motherboard/chassis fan channels cool the passive cards - run `sudo /usr/local/libexec/v100-fan-max.sh --discover` to map PWM channels to RPM sensors and persist `FAN_PATH` / `FAN_PWM_CHANNELS` (`--dry-run` preview, `--no-thermal` skips GPU warmup). On boards without controllable fans it persists `FAN_PATH=skip` cleanly and warns; use `FAN_PATH` manually or `FAN_PATH=skip` in `/etc/v100/undervolt.conf`.
 
 Config: `/etc/v100/undervolt.conf`. Logs: `/var/log/v100-vfe-undervolt.log`, `/var/log/v100-guard.log`, `/var/log/v100-emergency-latest.log`, `/var/log/bee-undervolt-stress-*.log`, `/var/log/bee-undervolt-calibrate-*.log`.
 
@@ -250,7 +270,8 @@ The flash is never modified, so a reboot always restores stock firmware.
 
 - Undervolting can cause silent wrong results or uncorrectable SRAM/ECC faults. Always run `verify` and a full 300 s `stress --hard`, especially after changing offsets. Our +300 short-test result failed a 300 s soak on one card; do not treat +300 as safe or sustained.
 - No modified firmware is shipped. Build payloads only from your own card's vBIOS dump; never reuse another firmware's payload. Unknown vBIOS versions are refused safely.
-- A matching vBIOS does not make an offset safe, GPU index says nothing about silicon, and offsets are per card. Start new cards at the uniform +100 floor; use `calibrate --soak-seconds 300` or soak-test; back off on any anomaly. Our old +200/+300 power numbers were short tests only; GPU1 failed a 300 s soak at +300, GPU0 stayed at +200, and our rig now runs GPU0 +200 / GPU1 +200.
+- A matching vBIOS does not make an offset safe, GPU index says nothing about silicon, and offsets are per card. Start new cards at the uniform +100 floor; use `calibrate --soak-seconds 300` or soak-test; back off on any anomaly. Our old +200/+300 power numbers were short tests only; GPU1 failed a 300 s soak at +300, GPU0 stayed at +200, and our rig now runs GPU0 +200 / GPU1 +200 after a fresh soak passed.
+- Fans default to quiet 85% (`FAN_MODE=quiet`). If cards overheat, switch to `FAN_MODE=max` (100%) or a safe custom PWM, check `nvidia-smi` temperatures and guard logs, and never lower fans while hot. Emergency/critical guard paths always force 100% fans regardless of mode.
 - Keep ECC on, the 200 W cap, and the guard/deadman enabled when persisted. Never overclock HBM.
 - V100 and V100S cards are passive; keep chassis airflow. Fan auto-detect only supports Fintek F71889A (`f71882fg`); use manual `FAN_PATH` or `FAN_PATH=skip` on other boards.
 - V100S: own vBIOS dump required, no V100S hardware was available on our rig, no measured V100S savings are claimed, and its undervolt settings are untested here. Never apply V100-specific assumptions to V100S (do not set HBM 877 or lock it to 1380 MHz). Verify + hard stress + calibrate with 300 s soak and back off on any anomaly before persisting.

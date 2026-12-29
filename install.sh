@@ -37,6 +37,8 @@ ASSUME_YES=0
 UNINSTALL=0
 PERSIST=0
 FAN_DISCOVER=0
+FAN_MODE_FLAG=""
+FAN_PWM_FLAG=""
 BOOT_UNITS=(v100-vfe-undervolt.service v100-dual-protection.service v100-dual-health.service v100-deadman.timer)
 
 usage() {
@@ -72,7 +74,7 @@ per card.
 
 The default floor is ONE UNIFORM +100 for every GPU (GPU0=GPU1=GPU2=GPU3=100):
 GPU numbering says nothing about silicon. Runtime offsets are per-GPU after
-calibration or explicit overrides (e.g. reference rig: GPU0 +200 / GPU1 +200).
+calibration or explicit overrides (e.g. reference rig: GPU0 +200 / GPU1 +100).
 Matching a vBIOS does NOT mean an offset is safe for your card; start at the
 +100 floor, verify + stress + soak, or let --calibrate search safely per GPU
 (quick probes, power-plateau/fault stop, backoff margin, final soak). Explicit
@@ -103,6 +105,12 @@ Options:
   --gpu3-payload FILE  use an explicit prebuilt payload for GPU3 (optional)
   --persist            after verify + stress SUCCEED, enable the 4 boot units
                        (otherwise try-only: reboot restores stock)
+  --fan-mode MODE      normal fan speed: quiet (85% = PWM 217, default),
+                       max (100% = PWM 255), or custom (uses FAN_PWM 0..255)
+  --fan-pwm N          custom raw PWM 0..255 (217=85%, 255=100%); implies
+                       --fan-mode custom if --fan-mode is omitted. Custom 0
+                       is allowed but not recommended. Emergency/critical
+                       guard paths ALWAYS force 255 (100%) regardless of mode.
   --fan-discover       run fan discovery (v100-fan-max.sh --discover) after
                        autoconfig and persist the detected fan mapping
   --stress-seconds S   hard stress duration after apply (default 30; 0=skip)
@@ -180,6 +188,22 @@ while [ $# -gt 0 ]; do
       [ $# -ge 2 ] || die "option $1 requires a value"
       GPU3_DUMP="$2"; shift 2 ;;
     --persist) PERSIST=1; shift ;;
+    --fan-mode)
+      [ $# -ge 2 ] || die "option $1 requires a value"
+      FAN_MODE_FLAG="${2,,}"
+      case "$FAN_MODE_FLAG" in
+        quiet|max|custom) ;;
+        *) die "--fan-mode must be quiet, max, or custom (got '$2')" ;;
+      esac
+      shift 2 ;;
+    --fan-pwm)
+      [ $# -ge 2 ] || die "option $1 requires a value"
+      [[ "$2" =~ ^[0-9]+$ ]] && [ "${#2}" -le 3 ] || die "--fan-pwm must be an integer 0..255 (got '$2')"
+      FAN_PWM_FLAG="$((10#$2))"
+      if [ "$FAN_PWM_FLAG" -lt 0 ] || [ "$FAN_PWM_FLAG" -gt 255 ]; then
+        die "--fan-pwm must be an integer 0..255 (got '$2')"
+      fi
+      shift 2 ;;
     --fan-discover) FAN_DISCOVER=1; shift ;;
     --stress-seconds)
       [ $# -ge 2 ] || die "option $1 requires a value"
@@ -201,6 +225,16 @@ for i in 0 1 2 3; do
     die "use either --gpu${i}-payload or --gpu${i}-dump for GPU${i}, not both"
   fi
 done
+if [ -n "$FAN_PWM_FLAG" ] && [ -z "$FAN_MODE_FLAG" ]; then
+  FAN_MODE_FLAG="custom"
+  echo "NOTE: --fan-pwm given without --fan-mode; selecting FAN_MODE=custom (PWM ${FAN_PWM_FLAG}/255)."
+fi
+if [ -n "$FAN_PWM_FLAG" ] && [ -n "$FAN_MODE_FLAG" ] && [ "$FAN_MODE_FLAG" != "custom" ]; then
+  echo "WARNING: FAN_PWM is only used with FAN_MODE=custom; FAN_MODE=${FAN_MODE_FLAG} overrides FAN_PWM=${FAN_PWM_FLAG}." >&2
+fi
+if [ "$FAN_MODE_FLAG" = "custom" ] && [ -n "$FAN_PWM_FLAG" ] && [ "$FAN_PWM_FLAG" = "0" ]; then
+  echo "WARNING: --fan-pwm 0 with FAN_MODE=custom leaves fans off during normal operation (not recommended); emergency/critical guard paths still force 255/255." >&2
+fi
 if [ "$APPLY_NOW" != 1 ] && [ "$PERSIST" = 1 ]; then
   die "--persist requires applying and verifying now (cannot combine with --no-apply); use 'sudo bee-undervolt persist' after a successful try"
 fi
@@ -522,7 +556,7 @@ fi
 if [ "$CALIBRATE" = 1 ]; then
   echo "NOTE: smart calibration will search per-GPU offsets starting at the uniform +100 floor; a matching vBIOS does NOT guarantee any offset is safe (silicon variation)."
 else
-  echo "NOTE: requested offsets GPU0=+${GPU0_OFFSET}, GPU1+=+${GPU1_OFFSET} (default floor is ONE UNIFORM +100 for every GPU; GPU numbering says nothing about silicon; runtime offsets are per-GPU after calibration/overrides, e.g. reference rig GPU0 +200 / GPU1 +200). A matching vBIOS does NOT mean an offset is safe: verify + stress + soak, or use --calibrate for a smart per-GPU search. High reference values must be explicit and are not guaranteed."
+  echo "NOTE: requested offsets GPU0=+${GPU0_OFFSET}, GPU1+=+${GPU1_OFFSET} (default floor is ONE UNIFORM +100 for every GPU; GPU numbering says nothing about silicon; runtime offsets are per-GPU after calibration/overrides, e.g. reference rig GPU0 +200 / GPU1 +100). A matching vBIOS does NOT mean an offset is safe: verify + stress + soak, or use --calibrate for a smart per-GPU search. High reference values must be explicit and are not guaranteed."
 fi
 
 # 1) Install payload manifest (metadata/hashes only), config template, scripts and units.
@@ -592,6 +626,42 @@ for i in 0 1 2 3; do
 done
 if ! "${AUTOCFG[@]}"; then
   die "autoconfiguration failed (message above); nothing was applied or enabled"
+fi
+
+# Apply --fan-mode / --fan-pwm choices to /etc/v100/undervolt.conf (defaults
+# quiet/217 already come from the template). Emergency/critical guard paths
+# always force 255 regardless of this normal-operation mode.
+if [ -n "$FAN_MODE_FLAG" ] || [ -n "$FAN_PWM_FLAG" ]; then
+  FAN_CONF_UPDATES=()
+  if [ -n "$FAN_MODE_FLAG" ]; then FAN_CONF_UPDATES+=("FAN_MODE=$FAN_MODE_FLAG"); fi
+  if [ -n "$FAN_PWM_FLAG" ]; then FAN_CONF_UPDATES+=("FAN_PWM=$FAN_PWM_FLAG"); fi
+  if ! python3 - /etc/v100/undervolt.conf "${FAN_CONF_UPDATES[@]}" <<'PY'
+import os
+import sys
+
+path = sys.argv[1]
+updates = dict(a.split("=", 1) for a in sys.argv[2:])
+with open(path, "r", encoding="utf-8", errors="replace") as fh:
+    lines = fh.read().splitlines()
+for key, val in updates.items():
+    prefix = key + "="
+    found = False
+    for i, line in enumerate(lines):
+        if line.lstrip().startswith(prefix):
+            lines[i] = prefix + val
+            found = True
+    if not found:
+        lines.append(prefix + val)
+tmp = path + ".tmp.fan"
+with open(tmp, "w", encoding="utf-8") as fh:
+    fh.write("\n".join(lines) + "\n")
+os.chmod(tmp, 0o644)
+os.replace(tmp, path)
+PY
+  then
+    die "failed to write selected fan mode/PWM to /etc/v100/undervolt.conf"
+  fi
+  echo "-- fan configuration written: ${FAN_CONF_UPDATES[*]} (emergency/critical always 255)"
 fi
 
 systemctl daemon-reload

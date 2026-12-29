@@ -73,8 +73,12 @@ after GPU1's +300 failure passed.
   pages/Xid/temperature, and latches an emergency stop without powering off.
 - Installs the `bee-undervolt` CLI for autoconfig, apply, persist, hash
   verification, and a harder TC+FFMA+FP64+ALU+HBM stress test.
-- Fan control targets the motherboard Fintek F71889A (`f71882fg`) as on our
-  test box. V100 and V100S cards are passive with no onboard fans.
+- Fan control targets chassis/motherboard fans on the Fintek F71889A
+  (`f71882fg`) as on our test box. V100 and V100S cards are passive with no
+  onboard fans. Normal fan mode is `FAN_MODE=quiet|max|custom`: default quiet
+  = 85% (raw PWM 217), max = 100% (PWM 255) for hot/overheating cards, custom
+  = raw `FAN_PWM` 0-255. Emergency/critical guard paths always force 100%
+  (255) regardless of mode.
 
 ## Supported GPUs: V100 and V100S (read first)
 
@@ -338,15 +342,28 @@ with no controllable PWM fans cleanly persist `FAN_PATH=skip`.
      (or hwmon path) persisted by discovery, or `FAN_PATH=skip`
      (`none`/`off` also disable).
    - Discovery persists the selected `FAN_PATH` and `FAN_PWM_CHANNELS` (e.g.
-     `1,3`); `FAN_PWM` default 217 = 85%. If channels are not mapped, set
-     `FAN_CHANNELS` (1..FAN_CHANNELS fallback). Keep `SM_CLOCK_LOCK`,
-     `POWER_CAP_W`, `ECC_ENFORCE` at safe values.
-4. **Test that RPM rises with duty.** Change duty or `FAN_PWM`, confirm the
-   mapped `fan*_input` RPM rises and that PWM readback equals the configured
+     `1,3`). Normal speed is `FAN_MODE=quiet|max|custom` (default `quiet` =
+     85%, raw PWM 217; `max` = 100%, raw PWM 255 for hot/overheating cards;
+     `custom` uses raw `FAN_PWM` 0-255, e.g. 217=85%, 255=100%; custom 0 stops
+     normal-operation fans and is not recommended). `FAN_PWM` is ignored in
+     quiet/max. If channels are not mapped, set `FAN_CHANNELS` (1..FAN_CHANNELS
+     fallback). Keep `SM_CLOCK_LOCK`, `POWER_CAP_W`, `ECC_ENFORCE` at safe values.
+   - Set mode with installer flags `--fan-mode quiet|max|custom` and
+     `--fan-pwm N` (implies custom if `--fan-mode` omitted), or at any time:
+     `sudo bee-undervolt fan quiet|max|custom [--pwm N]` (no args shows current
+     mode/effective PWM; `--dry-run` previews). `status` also shows fan
+     mode/effective PWM.
+4. **Test that RPM rises with duty.** Change duty or mode, confirm the mapped
+   `fan*_input` RPM rises and that PWM readback equals the configured effective
    duty; check GPU temperatures under `stress --hard`. Restore desired duty.
+   Never lower fans while GPUs are hot; if cards overheat choose `max` (or a
+   safe custom value) and verify `nvidia-smi` temperatures and guard logs.
+   Emergency and critical thermal paths (GPU >= `TEMP_CRIT` 75 C or memory
+   >= 75 C default, telemetry failure, emergency stop) always force raw PWM
+   255 (100%) regardless of `FAN_MODE`.
 5. **Persist only after tests.** Apply config (`sudo bee-undervolt apply` or
    rerun the try install), soak-test, then `sudo bee-undervolt persist` (or
-   `install.sh --persist`). Reboot and confirm fan duty/RPM and guard state.
+   `install.sh --persist`). Reboot and confirm fan mode/duty/RPM and guard state.
 6. **No controllable fans:** `--discover` persists `FAN_PATH=skip` cleanly;
    also set `FAN_PATH=skip` manually if discovery cannot run. Explicitly warn
    the user that UnderVolta cannot control cooling on this board and that
@@ -381,6 +398,8 @@ Options:
 | `--gpu0-payload`..`--gpu3-payload FILE` | Explicit prebuilt payload from that card's own dump (copied as-is; cannot combine with the matching dump flag) |
 | `--stress-seconds S` | Non-negative hard stress time (default 30; `0` skips stress, verify still runs) |
 | `--persist` | After successful validation, enable the four persistent boot units (rejected with `--no-apply`) |
+| `--fan-mode MODE` | Normal fan speed: `quiet` (85% = raw PWM 217, default), `max` (100% = raw PWM 255, for hot cards), or `custom` (uses `FAN_PWM`) |
+| `--fan-pwm N` | Custom raw PWM 0-255 (217=85%, 255=100%); implies `--fan-mode custom` if `--fan-mode` omitted; custom 0 allowed but not recommended; ignored in quiet/max. Emergency/critical always force 255 |
 | `--fan-discover` | Run `v100-fan-max.sh --discover` after autoconfig and persist the detected fan mapping |
 | `--no-apply` | Install files/config and start guard transiently without applying; exits 0; cannot be combined with `--persist` or `--calibrate` |
 | `--reset-stock-hashes` | Overwrite existing stock reference hashes before apply |
@@ -529,8 +548,9 @@ duty/RPM and guard logs to confirm the boot path works.
   `GPU1_BDF`, `GPU1_PAYLOAD` (up to `GPU3`), `POWER_CAP_W=200`,
   `POWER_SAFE_W=100`, `ECC_ENFORCE=1`, `SM_CLOCK_LOCK=1380,1380`,
   `FAN_PATH=auto` (Fintek F71889A auto only; `skip`/`none`/`off` disables;
-  explicit sysfs path for compatible manual control), `FAN_PWM=217`,
-  `FAN_CHANNELS=3`, optional `FAN_PWM_CHANNELS`, thermal tiers,
+  explicit sysfs path for compatible manual control), `FAN_MODE=quiet` (modes
+  `quiet`=85%/217 default, `max`=100%/255, `custom`=`FAN_PWM` 0-255),
+  `FAN_PWM=217`, `FAN_CHANNELS=3`, optional `FAN_PWM_CHANNELS`, thermal tiers,
   `GPU_NAME_MATCH=V100`, `GPU_COUNT`, `STOP_UNITS`, and calibrated per-GPU
   `GPU<n>_OFFSET` entries. Changes need `sudo bee-undervolt apply` (try) or
   `persist`.
@@ -550,11 +570,12 @@ Run as root (`sudo`).
 
 | Command | Behavior |
 | --- | --- |
-| `bee-undervolt status` | Config summary, service active/enabled state, emergency lock, heartbeat, GPU telemetry, stock hash presence |
+| `bee-undervolt status` | Config summary (incl. fan mode/effective PWM), service active/enabled state, emergency lock, heartbeat, GPU telemetry, stock hash presence |
 | `bee-undervolt verify [--save-stock]` | Runs deterministic TC/FP64/HBM verify per GPU (+ extra HBM integrity passes) and compares UUID-keyed stock reference. `--save-stock` saves only if all GPUs verify (only on stock). Missing reference file warns (not a pass); unreadable or missing per-UUID reference fails |
 | `bee-undervolt stress [--hard] [--seconds S] [--mem-mb M] [--allow-busy]` | Refuses if emergency lock present or busy GPUs (unless `--allow-busy`). Default 60 s, 512 MiB, `mix`. `--hard` = 6 phases `mix,tc,mem,mix,tc,mem` (3 under 6 s) with 2 GiB default. `--mem-mb 0`/omitted = default; negative rejected. Monitors ECC/retired/Xid/temp/telemetry/guard-lock every 0.5 s; exits 0 pass, 2 fail, 130 interrupted |
 | `bee-undervolt calibrate [--soak-seconds S] [--max-offset N] [--dry-run]` | Smart per-GPU offset search from uniform +100 floor: +50 steps, 15 s screening probes, 2.5 W plateau/temp/max/fault stop (>105% cap power anomaly also stops) with 50 safety backoff (one full +50 step) on every stop, 300 s decisive default final soak (`--soak-seconds`, 60 faster); `--max-offset` default 250 (hard max 500); updates `/etc/v100/undervolt.conf` with chosen per-GPU payloads/`GPU<n>_OFFSET`, leaves RAM override applied current boot, never enables boot units |
 | `bee-undervolt apply [--force]` | Apply RAM override now via injector; works in try mode with units not enabled (starts them transiently, never enables). Pre-checks payload/BDF/GPUs/busy; refuses emergency lock unless `--force`; nonzero if injection fails or guard/protection inactive |
+| `bee-undervolt fan [quiet|max|custom] [--pwm N] [--dry-run]` | Show or set normal fan mode/effective PWM. `quiet` = 85% (raw PWM 217, default); `max` = 100% (raw PWM 255, hot cards); `custom` = raw `FAN_PWM`/`--pwm` 0-255 (custom 0 not recommended). Writes config atomically, applies via fan helper, restarts guard; emergency/critical paths still force 100% |
 | `bee-undervolt persist` | Enable and verify the four persistent boot units (idempotent; returns 0/2) |
 | `bee-undervolt autoconfig [--gpu0-offset N] [--gpu1-offset M] [--gpu0-dump F] .. [--gpu3-dump F] [--gpu0-payload F] .. [--gpu3-payload F]` | Validate/plan all GPUs, build payloads from own dumps when given (or auto-detected backups), copy explicit payloads, atomically write `/etc/v100/undervolt.conf`; default uniform +100; fail closed on unknown vBIOS/missing payload |
 | `bee-undervolt emergency-clear` | Clear emergency lock, restore power cap, restart `v100-dual-protection.service` to record a fresh ECC/Xid baseline via guard reconfigure, then restart health + deadman timer; exits 2 on failure |
@@ -584,6 +605,10 @@ Run as root (`sudo`).
 | V100S has no manifest row / V100S layout unsupported | V100S is not in our reference manifest and we have no V100S hardware on our rig | Dump that V100S card's own vBIOS, verify with `--check-dump --vbios VER`, supply `--gpuN-dump`/explicit payload; unsupported layouts fail closed. V100S is untested here: uniform +100 floor, verify + hard stress + calibrate (300 s soak), back off on any anomaly; no measured V100S savings claims |
 | Unsupported GPU error (not V100/V100S) | Host has T4/P100/RTX/Quadro/other GPU | Only NVIDIA Tesla V100 (all form factors) and V100S PCIe 32GB (`sm_70`) are supported; stop and report unsupported hardware |
 | Fan discovery failed during `--fan-discover` | Probe refused (emergency lock/hot GPU) or update failed | Installer warns and continues with `FAN_PATH=auto` (guard skips if no F71889A). Inspect `v100-fan-max.sh --discover --dry-run`, fix issue, rerun `--discover`; set `FAN_PATH=skip` if unsupported |
+| Cards run hot / want louder fans | Default quiet mode is 85% (raw PWM 217); hot or high-load cards may need more | Check `nvidia-smi` temps and `/var/log/v100-guard.log`; choose `sudo bee-undervolt fan max` (100% = 255) or `sudo bee-undervolt fan custom --pwm N` (or reinstall with `--fan-mode max` / `--fan-mode custom --fan-pwm N`). Never lower fans while hot; emergency/critical guard paths always force 255 regardless of mode |
+| Fans stuck at configured low/custom speed or do not change | Wrong `FAN_MODE`, `FAN_PATH`/`FAN_PWM_CHANNELS` stale, or non-Fintek controller | `sudo bee-undervolt fan` / `status` show mode/effective PWM; `sudo bee-undervolt fan max` sets 100% and restarts guard; re-run `v100-fan-max.sh --discover`; if no supported controller set `FAN_PATH=skip`/manual path and control chassis fans in BIOS |
+| `--fan-mode`/`--fan-pwm` invalid | Bad installer/CLI fan option | `--fan-mode` must be `quiet|max|custom`; `--fan-pwm` integer 0..255 (implies custom if mode omitted; ignored in quiet/max). Invalid values fail before changes |
+| `bee-undervolt fan` refuses to change mode | Emergency lock present (`/run/v100-guard/emergency.lock`); fans held at emergency full 100% | Inspect logs/ECC per recovery guide, then `sudo bee-undervolt emergency-clear` before changing fan mode. `--dry-run`/inspect remain read-only |
 | Guard/service inactive | `systemctl status <unit> --no-pager`, `journalctl -u <unit> -b`, logs. Repair with `sudo ./install.sh --no-apply` (guard transient only) or full try with nvcc |
 | Deadman does not fire after guard stop | Expected: deadman skips only when `v100-dual-health.service` is deliberately stopped (`inactive`/`deactivating`). A `failed` guard still triggers it |
 | Fan control skipped / `no fan controller` | Expected on boards without Fintek F71889A. Run fan discovery, set `FAN_PATH` manually if supported, else `FAN_PATH=skip` and warn user; V100 and V100S cards are passive, keep chassis cooling and check temps |
