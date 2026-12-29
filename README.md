@@ -6,8 +6,8 @@ Lower power/heat at stock 1380 MHz clock, with **no physical vBIOS flash writes*
 
 | GPU | Stock power | Undervolted power | Saving |
 | --- | ---: | ---: | ---: |
-| GPU0 (`88.00.8D.00.08`) | 113 W | **88 W** (+300 VFE) | **−22.1 %** |
-| GPU1 (`88.00.4F.00.04`) | 114 W | **91–92 W** (+300 VFE) | **−20.2 %** |
+| GPU0 (`88.00.8D.00.08`) | 113 W | **88 W** (+300 VFE) | **âˆ’22.1 %** |
+| GPU1 (`88.00.4F.00.04`) | 114 W | **91â€“92 W** (+300 VFE) | **âˆ’20.2 %** |
 
 FFMA/MMA result hashes are identical to stock; ECC corrected/uncorrected and retired pages stayed 0/0. The reference boot default is **GPU0 +200 / GPU1 +300** for margin (both +300 also passed).
 
@@ -15,12 +15,12 @@ FFMA/MMA result hashes are identical to stock; ECC corrected/uncorrected and ret
 
 > **Safety:** undervolting can cause silent wrong results, not just crashes. Payloads are firmware-specific; always let the installer verify deterministic hashes and run the hard stress test. Never flash the payload to SPI, never change HBM clocks, keep ECC + power cap + fans + guard enabled. Not affiliated with NVIDIA. Use at your own risk.
 
-## Install — one command
+## Install â€” one command
 
 On the Linux server with V100s (root, `nvidia-smi` working, `nvcc` available for stress tools; no GPU compute jobs running):
 
 ```bash
-git clone <this-repo-url> UnderVolta
+git clone https://github.com/VideoBeeYT/UnderVolta.git
 cd UnderVolta
 chmod +x install.sh scripts/bee-undervolt scripts/v100-*.sh scripts/v100-*.py
 sudo ./install.sh
@@ -62,12 +62,12 @@ sudo bee-undervolt uninstall --yes   # disable boot services; reboot restores st
 
 The guard is a full systemd service stack installed and enabled by `install.sh`:
 
-- `v100-vfe-undervolt.service` — earliest boot unit; loads `nvidia` with modeset/drm blocked, writes per-GPU `vbios=` registry payloads **before** adapters open, forces init, logs to `/var/log/v100-vfe-undervolt.log`.
-- `v100-dual-protection.service` — configures each detected V100: 200 W cap, ECC enabled, persistence, SM clock lock (default `1380,1380`), Fintek fan duty 85% (auto-detected; safe no-op if no Fintek controller). Generates the guard baseline (`/run/v100-guard/baseline.json`).
-- `v100-dual-health.service` — always-on guard with **100 ms fast ECC/retired-page watcher** + 2 s temperature/power/Xid telemetry. On first new ECC (corrected or uncorrected), retired page, ECC-mode fault, NVRM Xid, thermal limit, or telemetry failure it latches `/run/v100-guard/emergency.lock`, kills GPU compute/known inference units, drops power cap to 100 W, sets full fans, snapshots `/var/log/v100-emergency-*.log`, and leaves the host up (alert-only, no auto poweroff). It also adapts power cap by temperature tiers (65/70/75 C).
-- `v100-deadman.timer` / `v100-deadman.service` — checks the guard heartbeat every 5 s. If the guard is **active** and its armed heartbeat is stale >60 s, it calls the guard's emergency path. If you intentionally stop the guard (e.g. benchmarks), the deadman checks `systemctl is-active v100-dual-health.service` and will **not** trip; still stop both `v100-deadman.timer` and `v100-dual-health.service` together when doing maintenance.
+- `v100-vfe-undervolt.service` â€” earliest boot unit; loads `nvidia` with modeset/drm blocked, writes per-GPU `vbios=` registry payloads **before** adapters open, forces init, logs to `/var/log/v100-vfe-undervolt.log`.
+- `v100-dual-protection.service` â€” configures each detected V100: 200 W cap, ECC enabled, persistence, SM clock lock (default `1380,1380`), Fintek fan duty 85% (auto-detected; safe no-op if no Fintek controller). Generates the guard baseline (`/run/v100-guard/baseline.json`).
+- `v100-dual-health.service` â€” always-on guard with **100 ms fast ECC/retired-page watcher** + 2 s temperature/power/Xid telemetry. On first new ECC (corrected or uncorrected), retired page, ECC-mode fault, NVRM Xid, thermal limit, or telemetry failure it latches `/run/v100-guard/emergency.lock`, kills GPU compute/known inference units, drops power cap to 100 W, sets full fans, snapshots `/var/log/v100-emergency-*.log`, and leaves the host up (alert-only, no auto poweroff). It also adapts power cap by temperature tiers (65/70/75 C).
+- `v100-deadman.timer` / `v100-deadman.service` â€” checks the guard heartbeat every 5 s. If the guard is **active** and its armed heartbeat is stale >60 s, it calls the guard's emergency path. If you intentionally stop the guard (e.g. benchmarks), the deadman checks `systemctl is-active v100-dual-health.service` and will **not** trip; still stop both `v100-deadman.timer` and `v100-dual-health.service` together when doing maintenance.
 
-Auto-config lives in `/etc/v100/undervolt.conf`: it supports any number of matching V100s (`GPU0_BDF`, `GPU0_PAYLOAD`, `GPU1_BDF`, `GPU1_PAYLOAD`, … up to 4), configurable power cap, fan PWM, temperature thresholds, GPU name match, and units to stop during emergency. The guard auto-detects GPU UUIDs/BDFs and the fan controller — no hardcoded UUIDs.
+Auto-config lives in `/etc/v100/undervolt.conf`: it supports any number of matching V100s (`GPU0_BDF`, `GPU0_PAYLOAD`, `GPU1_BDF`, `GPU1_PAYLOAD`, â€¦ up to 4), configurable power cap, fan PWM, temperature thresholds, GPU name match, and units to stop during emergency. The guard auto-detects GPU UUIDs/BDFs and the fan controller â€” no hardcoded UUIDs.
 
 Emergency log inspection:
 
@@ -124,19 +124,19 @@ results/                    raw stress_clock.py ladder logs
 | VFE offset | GPU0 power | GPU1 power |
 | ---: | ---: | ---: |
 | stock | 113 W | 114 W |
-| +50 | — | 109 W |
-| +75 | — | 107 W |
-| +100 | — | 105 W |
-| +125 | — | 103 W |
-| +150 | — | 102 W |
-| +175 | — | 98 W |
+| +50 | â€” | 109 W |
+| +75 | â€” | 107 W |
+| +100 | â€” | 105 W |
+| +125 | â€” | 103 W |
+| +150 | â€” | 102 W |
+| +175 | â€” | 98 W |
 | +200 | 94 W | 97 W |
-| +250 | — | 92 W |
-| +300 | **88 W** | **91–92 W** |
+| +250 | â€” | 92 W |
+| +300 | **88 W** | **91â€“92 W** |
 | +400 | 87 W | ~92 W |
 | +500 | 87 W | ~92 W |
 
-Curve flattens at the voltage floor; we backed off from +400/+500. Board-to-board variation is real — validate your own cards.
+Curve flattens at the voltage floor; we backed off from +400/+500. Board-to-board variation is real â€” validate your own cards.
 
 ## For AI agents & automation
 
@@ -146,12 +146,12 @@ See **[AGENTS.md](AGENTS.md)** for a complete playbook for Claude / DeepSeek / C
 
 Research/tooling inspiration and thanks:
 
-- [xmm2333/Tesla-v100-vbios-research](https://github.com/xmm2333/Tesla-v100-vbios-research) — VFE/Image3 tooling and GPC offset method
-- [scvxzf1/v100-vbios-research](https://github.com/scvxzf1/v100-vbios-research) — Linux RAM registry injection/table derivation
-- [Panchovix/nvidia-vbios-vix-editor](https://github.com/Panchovix/nvidia-vbios-vix-editor) — VFE encoder utilities
+- [xmm2333/Tesla-v100-vbios-research](https://github.com/xmm2333/Tesla-v100-vbios-research) â€” VFE/Image3 tooling and GPC offset method
+- [scvxzf1/v100-vbios-research](https://github.com/scvxzf1/v100-vbios-research) â€” Linux RAM registry injection/table derivation
+- [Panchovix/nvidia-vbios-vix-editor](https://github.com/Panchovix/nvidia-vbios-vix-editor) â€” VFE encoder utilities
 
 Payloads here built/validated independently on two Tesla V100-PCIE-16GB cards.
 
 ## License
 
-Custom **MIT + Anthropic/Claude Exclusion** license — see [LICENSE](LICENSE). In short: permissive for everyone except Anthropic PBC and its affiliates/Claude-branded use; individual end users may run it with the tools of their choice. This is not legal advice.
+Custom **MIT + Anthropic/Claude Exclusion** license â€” see [LICENSE](LICENSE). In short: permissive for everyone except Anthropic PBC and its affiliates/Claude-branded use; individual end users may run it with the tools of their choice. This is not legal advice.
