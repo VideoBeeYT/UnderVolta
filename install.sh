@@ -100,10 +100,10 @@ ln -sf /usr/local/sbin/bee-undervolt /usr/local/bin/bee-undervolt
 install -m 0755 "$REPO_DIR/scripts/v100-guard.py" /usr/local/libexec/v100-guard.py
 install -m 0755 "$REPO_DIR/scripts/v100-deadman.py" /usr/local/libexec/v100-deadman.py
 install -m 0755 "$REPO_DIR/scripts/v100-fan-max.sh" /usr/local/libexec/v100-fan-max.sh
-for u in v100-vfe-undervolt.service scripts/systemd/v100-dual-protection.service \
+for u in scripts/v100-vfe-undervolt.service scripts/systemd/v100-dual-protection.service \
          scripts/systemd/v100-dual-health.service scripts/systemd/v100-deadman.service \
          scripts/systemd/v100-deadman.timer; do
-  src="$REPO_DIR/$u"; [ -f "$src" ] || src="$REPO_DIR/scripts/systemd/$(basename "$u")"
+  src="$REPO_DIR/$u"
   install -m 0644 "$src" "/etc/systemd/system/$(basename "$u")"
 done
 

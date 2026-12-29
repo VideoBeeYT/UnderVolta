@@ -256,6 +256,12 @@ def detect_gpus():
         if len(parts) < 4:
             continue
         idx, name, uuid, bdf = parts[:4]
+        try:
+            bp = bdf.lower().split(":")
+            if len(bp) == 3:
+                bdf = "%04x:%s:%s" % (int(bp[0], 16) & 0xffff, bp[1].zfill(2), bp[2].zfill(2))
+        except Exception:
+            pass
         if GPU_NAME_MATCH and GPU_NAME_MATCH.lower() not in name.lower():
             continue
         found[uuid] = "V100-%s (%s)" % (idx, bdf)
