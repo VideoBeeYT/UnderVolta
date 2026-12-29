@@ -4,7 +4,7 @@
 # payloads generated locally from your own vBIOS dump (none are shipped).
 # Default floor is a SINGLE UNIFORM +100 for every GPU (GPU0..GPU3): GPU numbering
 # says nothing about silicon. Runtime offsets are PER-GPU after calibration or
-# explicit overrides (e.g. the reference rig settled on GPU0 +200 / GPU1 +100
+# explicit overrides (e.g. the reference rig settled on GPU0 +200 / GPU1 +200
 # after +300 soak failed on GPU1 only). Matching a vBIOS does NOT make an offset
 # safe for your silicon. Verify + stress + soak, or use `sudo bee-undervolt
 # calibrate` for a smart per-GPU offset search.

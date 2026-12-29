@@ -72,13 +72,13 @@ checksums repaired.
   silicon quality; every card starts at the same +100 floor. A matching vBIOS
   does not mean an offset is safe; cards vary in silicon quality. Use the
   smart calibration flow (`install.sh --calibrate` / `bee-undervolt calibrate`:
-  quick probes, plateau/fault stop, 30 safety backoff on every stop, final soak
+  15 s screening probes, plateau/fault stop, 50 safety backoff (one full +50 step) on every stop, decisive final soak
   default 300 s) to find a safe offset faster, or soak-test (`verify` +
   `stress --hard --seconds 300`) before raising. A 300 s soak at our old +300
   setting failed on GPU1 after ~94 s (Xid 172/48/13); GPU0 did not fail and
   stayed at +200. Test rig now runs (and persisted) per-card GPU0 +200 /
-  GPU1 +100; a fresh 300 s soak at that setting passed (0 ECC/Xid/memory errors,
-  hashes identical, max_temp 65.0 C, max_power 210.2 W, min_sm 690 MHz
+  GPU1 +200; a fresh 300 s soak at that setting passed (0 ECC/Xid/memory errors,
+  hashes identical, max_temp 65.0 C, max_power 191.9 W, min_sm 645 MHz
   transient under 65 C warm-tier 130 W cap restored after ~120 s).
   The +200/+300 values below were validated only on our two reference cards and
   must be passed explicitly (`--gpu0-offset 200 --gpu1-offset 300`).
@@ -103,7 +103,7 @@ up = lower voltage at the same clock). Reference metadata rules:
 - `install.sh` / `bee-undervolt autoconfig` default offset is the uniform
   **+100** for every GPU (V100 and V100S), not +200/+300. Offsets are per card;
   test-rig note: GPU1 failed a 300 s soak at +300 while GPU0 stayed at +200;
-  the rig now runs GPU0 +200 / GPU1 +100.
+  the rig now runs GPU0 +200 / GPU1 +200.
 - `manifest.tsv` columns: `VBIOS`, `OFFSET`, `GPU_HINT`, `FILE`, `SHA256`,
   `BYTES`. It holds metadata only; missing `.bin` files are expected.
 - When a locally generated payload's vBIOS+offset matches one of these rows,

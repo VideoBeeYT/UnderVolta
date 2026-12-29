@@ -5,7 +5,7 @@ VBIOS	OFFSET	GPU_HINT	FILE	SHA256	BYTES
 # explicitly (--gpuN-payload). Rows below are known-good reference hashes for the
 # listed vBIOS + offset. Default floor is a SINGLE UNIFORM +100 for every GPU
 # (GPU numbering says nothing about silicon); runtime offsets are per-GPU after
-# calibration/overrides (reference rig: GPU0 +200 / GPU1 +100 after +300 soak
+# calibration/overrides (reference rig: GPU0 +200 / GPU1 +200 after +300 soak
 # failed on GPU1 only). Matching a vBIOS never implies an offset is safe for
 # your silicon: verify + stress + soak, or use `bee-undervolt calibrate` for a
 # smart per-GPU offset search. Other positive offsets (<=500) can be generated

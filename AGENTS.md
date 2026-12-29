@@ -51,7 +51,7 @@ persisting again. Do **NOT** run nvflash/SPI writes, disable ECC to hide errors,
 ignore Xid/ECC/retired pages, overclock HBM, or repeatedly stress a failing
 offset. V100S is untested; fan auto-detect only handles Fintek F71889A on our
 test box (V100/V100S cards are passive). Note aggregate double-bit ECC counters
-can persist until driver reload; fresh 300 s soak at our GPU0 +200 / GPU1 +100
+can persist until driver reload; fresh 300 s soak at our GPU0 +200 / GPU1 +200
 after GPU1's +300 failure passed.
 
 ## What this repo does
@@ -168,14 +168,13 @@ after GPU1's +300 failure passed.
   error in GPC 5 TPC 2`), Xid 48 uncorrectable ECC, Xid 13 Graphics Exception.
   The guard's 100 ms fast ECC watcher latched `emergency.lock` and halted
   workloads cleanly at 61 C / 186.2 W / 1380 MHz. **GPU0 did NOT fail and stayed
-  at +200** (do not back GPU0 down to +100). GPU1 was backed down to +100; the
-  test rig now runs per-card offsets **GPU0 +200 / GPU1 +100**. A fresh 300 s
-  soak at GPU0 +200 / GPU1 +100 passed: STRESS OK, 0 ECC/Xid/memory errors,
+  at +200** (do not back GPU0 down to +100). GPU1 was first moved to +100 after +300 failed, then tested at +200 and kept there after a clean 300 s soak; the test rig now runs per-card offsets **GPU0 +200 / GPU1 +200**. A fresh 300 s
+  soak at GPU0 +200 / GPU1 +200 passed: STRESS OK, 0 ECC/Xid/memory errors,
   deterministic hashes identical to stock on both GPUs, `max_temp=65.0 C`,
-  `max_power=210.2 W`, `min_sm=690 MHz` (65 C hit the guard warm tier ->
-  temporary 130 W cap, restored 200 W after ~120 s cooldown; 690 MHz minimum
+  `max_power=191.9 W`, `min_sm=645 MHz` (65 C hit the guard warm tier ->
+  temporary 130 W cap, restored 200 W after ~120 s cooldown; 645 MHz minimum
   was transient under that cap, idle/normal 1380 MHz). The rig is persisted at
-  GPU0 +200 / GPU1 +100. **Never present +300 as safe or sustained; recommend a
+  GPU0 +200 / GPU1 +200. **Never present +300 as safe or sustained; recommend a
   full 300 s soak (or `--soak-seconds 300`) before persisting/raising.**
 - **Smart calibration** avoids long repeated stress runs:
   - Install path: `sudo ./install.sh --calibrate [--soak-seconds S] [--max-offset N] [--persist] [dumps flags]`.
@@ -187,8 +186,8 @@ after GPU1's +300 failure passed.
   - Already installed try: `sudo bee-undervolt calibrate [--soak-seconds S] [--max-offset N]`
     (also `--dry-run` / `--help`). Defaults: floor fixed at uniform **+100**
     (`--start-offset`), step **+50** (`--step`), `--max-offset` default **300**
-    (explicit up to hard max 500, must be >= 100), probe ~**8 s**
-    (`--probe-seconds`), backoff **30** (`--backoff`), plateau threshold
+    (explicit up to hard max 500, must be >= 100), probe **15 s** screening
+    (`--probe-seconds`), backoff **50** one full +50 step (`--backoff`), plateau threshold
     **2.5 W** (`--plateau-w`), `--soak-seconds 300` (`0` skips final soak;
     `60` = faster, less conservative), `--mem-mb 512` for quick probes (soak
     uses at least 1024), optional `--gpu0-dump`..`--gpu3-dump` (default auto
@@ -196,20 +195,20 @@ after GPU1's +300 failure passed.
     `bee-undervolt calibrate --help`.
   - Algorithm: for each GPU independently, start at +100 and step +50 up to
     max-offset. Each step generates candidate payloads from that card's own
-    dump, applies them, and runs a quick ~8 s stress/verify probe. Stop a GPU
+    dump, applies them, and runs a 15 s guarded screening stress/verify probe. Stop a GPU
     when power gain plateaus (<2.5 W), temperature/power safety limits are
     reached, max-offset is reached, or any fault occurs (hash mismatch,
     ECC/Xid/temperature/memory/guard latch). **Every stop (plateau, thermal
-    limit, power limit, reached max) also applies the 30 backoff**
+    limit, power limit, reached max) also applies the 50 backoff (one full +50 step)**
     (`chosen = max(+100, candidate - 30)`), so calibration never selects the
     exact top tested offset without margin. A fault backs off 30 from the last
     safe offset; if the +100 floor itself fails, calibration aborts. After all
     GPUs settle, apply the chosen offsets and run one final soak (300 s
-    default; soak failure backs off 30 and retries once, still failing aborts).
+    default; soak failure backs off 50 and retries once, still failing aborts).
     It updates `/etc/v100/undervolt.conf` with chosen per-GPU payloads/offsets
     and `GPU<n>_OFFSET` (offsets may differ per GPU and are backed off), leaves
     the chosen RAM override applied for this boot, and does not enable boot
-    units. Time estimate with defaults: roughly **6-8 minutes** (up to five 8 s
+    units. Time estimate with defaults: roughly **6-8 minutes** (up to five 15 s
     probes + apply/verify overhead + 300 s soak); `--soak-seconds 60` runs in
     roughly 2-3 minutes but is less conservative.
 - Always finish with `verify` + a full 300 s hard stress (`--stress-seconds 30`
@@ -509,8 +508,8 @@ duty/RPM and guard logs to confirm the boot path works.
   ECC counters from the fault can immediately re-latch the lock on health
   restart. Aggregate double-bit counters can persist until driver reload.
   After our GPU1 Xid 48 failure, only GPU1 was backed off to +100 while GPU0
-  stayed at +200; the fresh 300 s soak at GPU0 +200 / GPU1 +100 then passed
-  cleanly (max temp 65.0 C, max power 210.2 W, 0 errors, hashes identical).
+  stayed at +200; the fresh 300 s soak at GPU0 +200 / GPU1 +200 then passed
+  cleanly (max temp 65.0 C, max power 191.9 W, 0 errors, hashes identical).
   If a real hardware fault recurs at the lower offset, revert to stock
   (uninstall + reboot) and do not keep clearing the latch.
 - **Change offsets conservatively:** new/unknown cards start at the uniform
@@ -518,7 +517,7 @@ duty/RPM and guard logs to confirm the boot path works.
   `sudo bee-undervolt calibrate --soak-seconds 300 --max-offset 300` (soak
   default is 300). Manual overrides `--offset N` (all GPUs) or per-card
   `--gpu0-offset N --gpu1-offset N` are allowed; offsets are expected to differ
-  per card (our rig currently runs GPU0 +200 / GPU1 +100). Then `verify` +
+  per card (our rig currently runs GPU0 +200 / GPU1 +200). Then `verify` +
   `stress --hard --seconds 300`; persist only after clean results. Never jump
   to +200/+300 because the vBIOS matched; those were short tests on our two
   cards only, GPU1 failed a 300 s soak at +300, and GPU0 stayed at +200. The
@@ -553,7 +552,7 @@ Run as root (`sudo`).
 | `bee-undervolt status` | Config summary, service active/enabled state, emergency lock, heartbeat, GPU telemetry, stock hash presence |
 | `bee-undervolt verify [--save-stock]` | Runs deterministic TC/FP64/HBM verify per GPU (+ extra HBM integrity passes) and compares UUID-keyed stock reference. `--save-stock` saves only if all GPUs verify (only on stock). Missing reference file warns (not a pass); unreadable or missing per-UUID reference fails |
 | `bee-undervolt stress [--hard] [--seconds S] [--mem-mb M] [--allow-busy]` | Refuses if emergency lock present or busy GPUs (unless `--allow-busy`). Default 60 s, 512 MiB, `mix`. `--hard` = 6 phases `mix,tc,mem,mix,tc,mem` (3 under 6 s) with 2 GiB default. `--mem-mb 0`/omitted = default; negative rejected. Monitors ECC/retired/Xid/temp/telemetry/guard-lock every 0.5 s; exits 0 pass, 2 fail, 130 interrupted |
-| `bee-undervolt calibrate [--soak-seconds S] [--max-offset N] [--dry-run]` | Smart per-GPU offset search from uniform +100 floor: +50 steps, ~8 s probes, 2.5 W plateau/temp/power/max/fault stop with 30 safety backoff on every stop, 300 s default final soak (`--soak-seconds`, 60 faster); `--max-offset` default 300 (hard max 500); updates `/etc/v100/undervolt.conf` with chosen per-GPU payloads/`GPU<n>_OFFSET`, leaves RAM override applied current boot, never enables boot units |
+| `bee-undervolt calibrate [--soak-seconds S] [--max-offset N] [--dry-run]` | Smart per-GPU offset search from uniform +100 floor: +50 steps, 15 s screening probes, 2.5 W plateau/temp/power/max/fault stop with 50 safety backoff (one full +50 step) on every stop, 300 s decisive default final soak (`--soak-seconds`, 60 faster); `--max-offset` default 300 (hard max 500); updates `/etc/v100/undervolt.conf` with chosen per-GPU payloads/`GPU<n>_OFFSET`, leaves RAM override applied current boot, never enables boot units |
 | `bee-undervolt apply [--force]` | Apply RAM override now via injector; works in try mode with units not enabled (starts them transiently, never enables). Pre-checks payload/BDF/GPUs/busy; refuses emergency lock unless `--force`; nonzero if injection fails or guard/protection inactive |
 | `bee-undervolt persist` | Enable and verify the four persistent boot units (idempotent; returns 0/2) |
 | `bee-undervolt autoconfig [--gpu0-offset N] [--gpu1-offset M] [--gpu0-dump F] .. [--gpu3-dump F] [--gpu0-payload F] .. [--gpu3-payload F]` | Validate/plan all GPUs, build payloads from own dumps when given (or auto-detected backups), copy explicit payloads, atomically write `/etc/v100/undervolt.conf`; default uniform +100; fail closed on unknown vBIOS/missing payload |
@@ -571,7 +570,7 @@ Run as root (`sudo`).
 | `verify` says no stock reference hashes / `[no-reference]` | Reference never recorded (or lacks this GPU UUID). Restore stock, `sudo bee-undervolt verify --save-stock`, reinstall/try and verify. Never save while undervolted |
 | `verify` unreadable reference / exits 2 without MISMATCH | Corrupt reference JSON or missing GPU UUID alongside others. Restore stock, re-record `verify --save-stock` |
 | `verify` `MISMATCH` / hash mismatch | Silent wrong results. Run `sudo bee-undervolt uninstall --yes && sudo reboot`; report hashes/GPU/vBIOS. Do not persist this offset; lower offset later |
-| Stress failure (ECC/Xid/temp/memory) | Guard stays in control. Do not raise offsets. Inspect `/var/log/bee-undervolt-stress-*.log`, guard logs, ECC counters; back down the failing card (per-card offsets) or revert to stock, then re-soak 300 s. Our old +300 failed a 300 s soak on GPU1 after ~94 s (Xid 172 LRF SRAM / Xid 48 / Xid 13); GPU0 stayed at +200 and the rig now runs GPU0 +200 / GPU1 +100 |
+| Stress failure (ECC/Xid/temp/memory) | Guard stays in control. Do not raise offsets. Inspect `/var/log/bee-undervolt-stress-*.log`, guard logs, ECC counters; back down the failing card (per-card offsets) or revert to stock, then re-soak 300 s. Our old +300 failed a 300 s soak on GPU1 after ~94 s (Xid 172 LRF SRAM / Xid 48 / Xid 13); GPU0 stayed at +200 and the rig now runs GPU0 +200 / GPU1 +200 |
 | `stress` says `emergency lock present` | Inspect emergency/guard logs and ECC counters; back off/revert; then `sudo bee-undervolt emergency-clear` before stress. It restarts protection to record a fresh baseline |
 | `status` shows `emergency.lock: PRESENT` | Inspect `/var/log/v100-emergency-latest.log`, `/var/log/v100-guard.log`, `nvidia-smi -q -d ECC,PAGE_RETIREMENT`. Then `sudo bee-undervolt emergency-clear` (refreshes baseline via protection reconfigure; aggregate double-bit counters can persist until driver reload). If a real hardware-like fault recurs, revert to stock/lower offset |
 | `--no-apply --persist` rejected | By design: no-apply cannot persist. Run try install first, validate, then `persist` or rerun with `--persist` |

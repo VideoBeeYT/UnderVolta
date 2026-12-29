@@ -327,9 +327,9 @@ class BeeUndervoltTests(unittest.TestCase):
         self.assertEqual(a.start_offset, 100)
         self.assertEqual(a.max_offset, 300)
         self.assertEqual(a.step, 50)
-        self.assertEqual(a.probe_seconds, 8.0)
+        self.assertEqual(a.probe_seconds, 15.0)
         self.assertEqual(a.soak_seconds, 300.0)
-        self.assertEqual(a.backoff, 30)
+        self.assertEqual(a.backoff, 50)
         self.assertEqual(a.plateau_w, 2.5)
         self.assertFalse(a.dry_run)
         a = ap.parse_args(["calibrate", "--start-offset", "120", "--max-offset", "450",
@@ -542,14 +542,14 @@ class BeeUndervoltTests(unittest.TestCase):
                                   apply_fn=apply_fn, probe_fn=probe_fn, log_fn=logs.append)
         self.assertTrue(res["ok"])
         self.assertFalse(res["aborted"])
-        self.assertEqual(res["chosen"], {0: 270, 1: 270})
+        self.assertEqual(res["chosen"], {0: 250, 1: 250})
         self.assertEqual(len(res["steps"]), 5)
         self.assertEqual([c["offsets"] for c in res["steps"]],
                          [{0: 100, 1: 100}, {0: 150, 1: 150}, {0: 200, 1: 200},
                           {0: 250, 1: 250}, {0: 300, 1: 300}])
         # 5 candidate applies + 1 final apply of chosen offsets
         self.assertEqual(len(apply_calls), 6)
-        self.assertEqual(apply_calls[-1], {0: 270, 1: 270})
+        self.assertEqual(apply_calls[-1], {0: 250, 1: 250})
         self.assertFalse(any(c[2] for c in probe_calls))
         self.assertTrue(any("probe step 1 start" in x for x in logs))
         self.assertTrue(any("calibrate OK" in x for x in logs))
@@ -575,7 +575,7 @@ class BeeUndervoltTests(unittest.TestCase):
         res = mod.run_calibration([0, 1], 100, 300, 50, 8.0, 0.0,
                                   apply_fn=apply_fn, probe_fn=probe_fn, log_fn=logs.append)
         self.assertTrue(res["ok"])
-        self.assertEqual(res["chosen"], {0: 170, 1: 170})
+        self.assertEqual(res["chosen"], {0: 150, 1: 150})
         self.assertEqual(len(res["steps"]), 3)
         self.assertEqual(len(probe_calls), 3)
         self.assertEqual(len(apply_calls), 4)
@@ -884,7 +884,7 @@ GPU_NAME_MATCH=V100
                            capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("calibrate dry-run: plan only, no changes will be made", r.stdout)
-        self.assertIn("start=+100 max=+300 step=+50 probe=8.0s soak=300.0s backoff=30", r.stdout)
+        self.assertIn("start=+100 max=+300 step=+50 probe=15.0s soak=300.0s backoff=50", r.stdout)
         self.assertIn("+100, +150, +200, +250, +300", r.stdout)
         self.assertIn("dry-run complete; nothing changed", r.stdout)
         r = subprocess.run([sys.executable, str(SCRIPT), "calibrate", "--dry-run",

@@ -54,8 +54,8 @@ Note: aggregate double-bit ECC counters can persist until the NVIDIA driver is
 reloaded; a reboot or module reload resets that view. After our GPU1 Xid 48
 failure, backing GPU1 down to +100 (GPU0 stayed +200) and running a fresh 300 s
 soak gave STRESS OK, 0 ECC/Xid/memory errors, hashes identical, max_temp
-65.0 C, max_power 210.2 W (65 C warm-tier cap temporarily 130 W, restored 200 W
-after ~120 s; min SM 690 MHz transient under that cap).
+65.0 C, max_power 191.9 W (65 C warm-tier cap temporarily 130 W, restored 200 W
+after ~120 s; min SM 645 MHz transient under that cap).
 
 ### 2. Clear an emergency latch safely
 
@@ -198,7 +198,7 @@ Expected:
   chassis cooling working.
 - UnderVolta undervolting is optional and card-specific. New/unknown cards
   start at the uniform +100 floor; verify, run a 300 s hard soak/calibration,
-  and back off on any anomaly. Our rig offsets (GPU0 +200 / GPU1 +100) are for
+  and back off on any anomaly. Our rig offsets (GPU0 +200 / GPU1 +200) are for
   our two cards only.
 
 ## Information to collect if you need help

@@ -562,7 +562,7 @@ def make_install_flow():
         ("3", "Build tools", "Compile bee_gpu_stress with nvcc -O3 -arch=sm_70.", BLUE, icon_gear, "NVCC"),
         ("4", "Save stock hashes", "Record deterministic TC, FP64 and HBM hashes per GPU UUID.", PURPLE, icon_db, "REFERENCE"),
         ("5", "Try RAM override", "Apply at uniform +100 (same for every GPU) for this boot only.", AMBER, icon_bolt, "TRY +100"),
-        ("6", "Calibrate + stress", "Quick probes, plateau/fault stop, 30 backoff, 300 s soak default.", GREEN, icon_shield, "CALIBRATE"),
+        ("6", "Calibrate + stress", "15 s screening probes, plateau/fault stop, 50 backoff (one full step), decisive 300 s soak default.", GREEN, icon_shield, "CALIBRATE"),
         ("7", "Persist when proven", "Run bee-undervolt persist (or install.sh --persist) to enable boot units.", AMBER, icon_lock, "OPT-IN"),
     ]
     x0, cw, gap = 75, 190, 20
@@ -602,7 +602,7 @@ def make_install_flow():
     icon_chip(c, 850, iy + 46, 19, AMBER)
     c.text(886, iy + 24, "Before you start", 22, "bold", AMBER)
     c.paragraph(836, iy + 68,
-                "Python3, systemd, NVIDIA driver, CUDA (nvcc), root, idle GPUs. V100/V100S supported (V100S untested, own dump). Default +100; calibrate 300 s soak; rig now GPU0 +200 / GPU1 +100.",
+                "Python3, systemd, NVIDIA driver, CUDA (nvcc), root, idle GPUs. V100/V100S supported (V100S untested, own dump). Default +100; calibrate 300 s soak; rig now GPU0 +200 / GPU1 +200.",
                 668, size=15, kind="regular", fill=TEXT, lh=22)
 
     c.footer()
