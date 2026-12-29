@@ -1,0 +1,14 @@
+[Unit]
+Description=Configure Tesla V100 power cap / ECC / persistence / fans
+After=systemd-modules-load.service v100-vfe-undervolt.service
+Wants=systemd-modules-load.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=-/usr/sbin/modprobe f71882fg
+ExecStart=/usr/bin/python3 -u /usr/local/libexec/v100-guard.py --configure
+ExecStartPost=-/usr/local/libexec/v100-fan-max.sh
+
+[Install]
+WantedBy=multi-user.target

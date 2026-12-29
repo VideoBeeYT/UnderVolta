@@ -1,0 +1,5 @@
+VBIOS	OFFSET	GPU_HINT	FILE	SHA256	BYTES
+# Reference payloads shipped in this repository. Installer matches GPU vBIOS + requested offset.
+88.00.8D.00.08	200	0	gpu0_vfe_plus200.bin	ecde395525fd5ec3205f0f239304bdb4b238265ba6599db4c91f9443f5a11f95	339968
+88.00.8D.00.08	300	0	gpu0_vfe_plus300.bin	f888b979a360a09a1cf593c69066a25cd17cca7784022275ff053f58dfadf8c8	339968
+88.00.4F.00.04	300	1	gpu1_vfe_plus300.bin	259b65ec9ddee3f833b5ae9c950706a82930df12540e2d075657fcc0bef0e2b0	327680

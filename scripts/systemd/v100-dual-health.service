@@ -1,0 +1,18 @@
+[Unit]
+Description=Tesla V100 fail-safe thermal/ECC/Xid guard
+Requires=v100-dual-protection.service
+After=v100-dual-protection.service
+StartLimitIntervalSec=20
+StartLimitBurst=3
+
+[Service]
+Type=notify
+NotifyAccess=all
+ExecStart=/usr/bin/python3 -u /usr/local/libexec/v100-guard.py
+WatchdogSec=30
+Restart=always
+RestartSec=2
+TimeoutStartSec=45
+
+[Install]
+WantedBy=multi-user.target

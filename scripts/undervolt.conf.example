@@ -1,0 +1,31 @@
+# BeeUndervolt-V100 configuration (sourced by injector; parsed by guard/CLI).
+# BDFs and payload paths are auto-filled by install.sh / bee-undervolt autoconfig.
+GPU0_BDF=0000:02:00.0
+GPU1_BDF=0000:03:00.0
+GPU0_PAYLOAD=/etc/v100/gpu0_vfe_plus200.bin
+GPU1_PAYLOAD=/etc/v100/gpu1_vfe_plus300.bin
+
+# Safety envelope
+POWER_CAP_W=200
+POWER_SAFE_W=100
+ECC_ENFORCE=1
+SM_CLOCK_LOCK=1380,1380
+FAN_PATH=auto
+FAN_PWM=217
+FAN_CHANNELS=3
+
+# Thermal tiers (keep the GPU cool; undervolted cards normally sit ~35-45 C)
+TEMP_WARM_C=65
+TEMP_HOT_C=70
+TEMP_CRIT_C=75
+TEMP_SHUTDOWN_C=79
+MEM_TEMP_SHUTDOWN_C=80
+TEMP_RECOVER_C=60
+POLL_SECONDS=2
+ECC_FAST_MS=100
+
+# Auto-detection
+GPU_NAME_MATCH=V100
+GPU_COUNT=0   # 0 = any number of matching V100s; set to 1/2/... to enforce
+STOP_UNITS=project-neo.service,qwen4.service,chinook-qwen4.service
+NVIDIA_SMI=/usr/bin/nvidia-smi
