@@ -378,7 +378,20 @@ def test_guard_units(tmp):
     check("guard --dry-run no 'full poweroff' text", "full poweroff" not in r.stdout.lower())
     check("guard --dry-run writes no state", not dry_state.exists())
     r = subprocess.run([sys.executable, str(GUARD), "--help"], capture_output=True, text=True, env=env)
-    check("guard --help rc 0", r.returncode == 0 and "--dry-run" in r.stdout)
+    check("guard --help rc 0", r.returncode == 0 and "--dry-run" in r.stdout
+          and "--reset-baseline" in r.stdout)
+    rb_state = tmp / "rb-state"
+    rb_state.mkdir(parents=True, exist_ok=True)
+    (rb_state / "emergency.lock").write_text("ECC fault test\n")
+    rb_env = dict(os.environ, BEE_UNDERVOLT_CONF=str(conf), V100_GUARD_STATE_DIR=str(rb_state),
+                  V100_GUARD_LOG=str(tmp / "guard.log"), V100_GUARD_EMERG_DIR=str(tmp / "emerg"))
+    r = subprocess.run([sys.executable, str(GUARD), "--reset-baseline"],
+                       capture_output=True, text=True, env=rb_env)
+    check("guard --reset-baseline refuses while emergency lock latched",
+          r.returncode == 2 and "emergency lock" in (r.stdout + r.stderr).lower()
+          and "emergency-clear" in (r.stdout + r.stderr)
+          and (rb_state / "emergency.lock").exists()
+          and not (rb_state / "baseline.json").exists(), r.stdout + r.stderr)
     r = subprocess.run([sys.executable, str(GUARD), "--bogus-option"], capture_output=True, text=True, env=env)
     check("guard unknown option rejected", r.returncode == 2, r.stdout + r.stderr)
     if os.name == "posix":
@@ -398,6 +411,10 @@ def test_guard_units(tmp):
         check("guard --emergency-test writes snapshot (no latch)",
               r.returncode == 0 and (em / "v100-emergency-latest.log").exists()
               and not (cstate / "emergency.lock").exists(), r.stderr[-300:])
+        r = subprocess.run([sys.executable, str(GUARD), "--reset-baseline"],
+                           capture_output=True, text=True, env=env2)
+        check("guard --reset-baseline without GPUs -> standby rc 1 (no crash)",
+              r.returncode == 1 and "STANDBY" in (r.stdout + r.stderr), r.stdout + r.stderr)
 
     # config example parses cleanly in the guard parser (no hardcoded-breakage)
     g2 = load_module("ut_guard_ex", GUARD, {"BEE_UNDERVOLT_CONF": str(CONF_EX),
@@ -708,6 +725,27 @@ def test_units_and_install_text():
           "def gpu_model(name):" in inst
           and "not a supported GPU; supported: NVIDIA Tesla V100 / Tesla V100S (sm_70)" in inst
           and '"V100" not in' not in inst)
+    # Recovery-path source checks (owned files): RAM-only injector + uninstall.
+    inj_txt = INJECTOR.read_text()
+    check("injector writes only RAM registry key (no flash tools)",
+          "/proc/driver/nvidia/gpus/$bdf/registry" in inj_txt
+          and "nvflash" not in inj_txt.lower()
+          and "/dev/mtd" not in inj_txt
+          and "vbios=" in inj_txt)
+    check("injector modprobe block matches uninstall cleanup path",
+          "MODPROBE_CONF=/etc/modprobe.d/zz-v100-vfe-undervolt.conf" in inj_txt
+          and "zz-v100-vfe-undervolt.conf" in inst)
+    check("install.sh --uninstall disables all guard units + removes modprobe block",
+          all(u in inst for u in ("v100-deadman.timer", "v100-deadman.service",
+                                  "v100-dual-health.service", "v100-dual-protection.service",
+                                  "v100-vfe-undervolt.service"))
+          and "rm -f /etc/modprobe.d/zz-v100-vfe-undervolt.conf" in inst
+          and "systemctl daemon-reload" in inst)
+    guard_txt = GUARD.read_text()
+    check("guard emergency snapshot paths documented in code",
+          'EMERG_DIR = Path(os.environ.get("V100_GUARD_EMERG_DIR", "/var/log"))' in guard_txt
+          and 'EMERG_LATEST = EMERG_DIR / "v100-emergency-latest.log"' in guard_txt
+          and "no automatic poweroff" in guard_txt.lower())
     check("install.sh has V100S NOTE/untested warning",
           "Tesla V100S detected" in inst and "UNTESTED" in inst
           and "PF_HAS_V100S" in inst)

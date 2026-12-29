@@ -245,8 +245,15 @@ if [ "$UNINSTALL" = 1 ]; then
            v100-dual-protection.service v100-vfe-undervolt.service; do
     if [ -e "/etc/systemd/system/$u" ] && command -v systemctl >/dev/null 2>&1; then
       if ! systemctl disable --now "$u" >/dev/null 2>&1; then
-        echo "WARNING: failed to disable $u" >&2
-        rc=1
+        # Static oneshot units (v100-deadman.service) have no [Install] section;
+        # disable may report an error even though stop succeeded. Only fail if
+        # the unit is still active or enabled.
+        systemctl stop "$u" >/dev/null 2>&1 || true
+        if systemctl is-active --quiet "$u" 2>/dev/null || \
+           systemctl is-enabled --quiet "$u" 2>/dev/null; then
+          echo "WARNING: failed to disable/stop $u" >&2
+          rc=1
+        fi
       fi
     fi
   done

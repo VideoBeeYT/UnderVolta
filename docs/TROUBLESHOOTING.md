@@ -2,6 +2,13 @@
 
 Common UnderVolta problems and fixes. Run commands as root (`sudo`).
 
+> **Something went wrong / emergency recovery?** Start with
+> [RECOVERY.md](RECOVERY.md) for the calm step-by-step guide (RAM-only override
+> means rebooting/unloading the driver restores stock; rescue-mode commands,
+> cold power cycle, emergency-clear, full uninstall, and what not to do).
+> UnderVolta never flashes the SPI flash; do not run nvflash write commands or
+> disable ECC to hide errors.
+
 ## Install problems
 
 | Symptom | Cause | Fix |

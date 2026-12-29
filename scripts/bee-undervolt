@@ -1030,8 +1030,18 @@ def cmd_status(args):
     for u in ("v100-vfe-undervolt.service", "v100-dual-protection.service",
               "v100-dual-health.service", "v100-deadman.timer"):
         print("  %-32s %s" % (u, "active" if systemd_active(u) else "inactive"))
-    print("  emergency.lock: %s" % ("PRESENT - GPU work latched; run 'sudo bee-undervolt emergency-clear'"
-                                    if EMERG_LOCK.exists() else "clear"))
+    lock_present = EMERG_LOCK.exists()
+    print("  emergency.lock: %s" % ("PRESENT - GPU work latched (see recovery steps below)"
+                                    if lock_present else "clear"))
+    if lock_present:
+        print("\nrecovery (inspect FIRST, do not clear blindly):")
+        print("  sudo tail -n 80 /var/log/v100-emergency-latest.log")
+        print("  sudo tail -n 80 /var/log/v100-guard.log")
+        print("  nvidia-smi -q -d ECC,PAGE_RETIREMENT")
+        print("  clear latch + refresh guard baseline: sudo bee-undervolt emergency-clear")
+        print("  revert to stock (RAM override cleared on reboot): sudo bee-undervolt uninstall --yes && sudo reboot")
+        print("  manual boot-unit disable: sudo systemctl disable --now v100-deadman.timer v100-deadman.service "
+              "v100-dual-health.service v100-dual-protection.service v100-vfe-undervolt.service")
     if HEARTBEAT.exists():
         try:
             hb = json.loads(HEARTBEAT.read_text())
@@ -1068,6 +1078,11 @@ def ensure_stress_bin():
 
 def cmd_verify(args):
     need_root()
+    if EMERG_LOCK.exists():
+        sys.exit("verify: guard emergency lock present (%s); GPU work is latched and verify will not run. "
+                 "Inspect /var/log/v100-emergency-latest.log, /var/log/v100-guard.log and "
+                 "'nvidia-smi -q -d ECC,PAGE_RETIREMENT' first; then run 'sudo bee-undervolt emergency-clear' "
+                 "(or 'sudo bee-undervolt uninstall --yes' + reboot to restore stock)." % EMERG_LOCK)
     ensure_stress_bin()
     gpus = collect_gpus()
     if not gpus:
@@ -1199,7 +1214,9 @@ def cmd_stress(args):
     ensure_stress_bin()
     require_conf()
     if EMERG_LOCK.exists():
-        sys.exit("emergency lock present (%s); run 'sudo bee-undervolt emergency-clear' first" % EMERG_LOCK)
+        sys.exit("stress: guard emergency lock present (%s); GPU work is latched and stress will not run. "
+                 "Inspect the emergency/guard logs and ECC counters first, then run "
+                 "'sudo bee-undervolt emergency-clear' (or uninstall --yes + reboot to restore stock)." % EMERG_LOCK)
     gpus = collect_gpus()
     if not gpus:
         sys.exit("no GPUs visible")
@@ -1621,8 +1638,10 @@ def cmd_calibrate(args):
     ensure_stress_bin()
     cfg = require_conf()
     if EMERG_LOCK.exists():
-        sys.exit("calibrate: guard emergency lock present (%s); inspect logs and run "
-                 "'sudo bee-undervolt emergency-clear' (or uninstall + reboot) before calibrating" % EMERG_LOCK)
+        sys.exit("calibrate: guard emergency lock present (%s); inspect /var/log/v100-emergency-latest.log, "
+                 "/var/log/v100-guard.log and 'nvidia-smi -q -d ECC,PAGE_RETIREMENT' first, then run "
+                 "'sudo bee-undervolt emergency-clear' (or uninstall --yes + reboot to restore stock) "
+                 "before calibrating" % EMERG_LOCK)
     gpus = sorted(collect_gpus(), key=lambda x: int(x["index"]))
     if not gpus:
         sys.exit("calibrate: no GPUs visible")
@@ -1916,8 +1935,12 @@ def restart_guard_units():
 def cmd_apply(args):
     need_root()
     cfg = require_conf()
-    if EMERG_LOCK.exists() and not getattr(args, "force", False):
-        sys.exit("emergency lock present (%s); inspect logs and run 'sudo bee-undervolt emergency-clear' first (or pass --force)" % EMERG_LOCK)
+    if EMERG_LOCK.exists():
+        sys.exit("apply: guard emergency lock present (%s); refusing to apply or clear the latch automatically. "
+                 "Inspect /var/log/v100-emergency-latest.log, /var/log/v100-guard.log and "
+                 "'nvidia-smi -q -d ECC,PAGE_RETIREMENT' first; then run 'sudo bee-undervolt emergency-clear' "
+                 "(explicit latch clear) or 'sudo bee-undervolt uninstall --yes' + reboot to restore stock. "
+                 "--force does NOT override an emergency latch." % EMERG_LOCK)
     if not INJECT.exists():
         sys.exit("apply: missing %s" % INJECT)
     for k, v in sorted(cfg.items()):
@@ -1961,10 +1984,29 @@ def cmd_apply(args):
     return 0
 
 
+UNINSTALL_UNITS = (
+    "v100-deadman.timer", "v100-deadman.service", "v100-dual-health.service",
+    "v100-dual-protection.service", "v100-vfe-undervolt.service",
+)
+MANUAL_DISABLE_CMD = (
+    "sudo systemctl disable --now v100-deadman.timer v100-deadman.service "
+    "v100-dual-health.service v100-dual-protection.service v100-vfe-undervolt.service"
+)
+
+
+def systemd_enabled(unit):
+    p = run(["systemctl", "is-enabled", unit], timeout=5)
+    out = (p.stdout or "").strip().splitlines()
+    state = out[0].strip().lower() if out else ""
+    return p.returncode == 0 and (state == "enabled" or state.startswith("enabled"))
+
+
 def cmd_emergency_clear(args):
     need_root()
     cfg = load_conf()
     cap = cfg.get("POWER_CAP_W", "200")
+    print("emergency-clear: stopping guard/deadman, removing lock, restoring POWER_CAP_W=%s, "
+          "refreshing guard ECC/Xid baseline via v100-dual-protection.service" % cap)
     failures = []
     for u in ("v100-deadman.timer", "v100-deadman.service", "v100-dual-health.service"):
         p = run(["systemctl", "stop", u], timeout=15)
@@ -1986,6 +2028,8 @@ def cmd_emergency_clear(args):
             msg = "GPU%s power limit set failed: %s" % (g["index"], (p.stderr or p.stdout).strip())
             print("warning: " + msg)
             failures.append(msg)
+        else:
+            print("restored power cap %s W on GPU%s (%s)" % (cap, g["index"], g["pci.bus_id"]))
     # Re-run protection/configure so the guard records a fresh baseline from the
     # current ECC/Xid state. Without this, persistent aggregate ECC counters from
     # the fault immediately re-latch the emergency lock on health restart.
@@ -2005,29 +2049,49 @@ def cmd_emergency_clear(args):
         if p.returncode != 0:
             failures.append("start %s failed: %s" % (u, (p.stderr or p.stdout).strip()))
     time.sleep(1)
-    for u in ("v100-dual-health.service", "v100-deadman.timer"):
+    for u in ("v100-dual-protection.service", "v100-dual-health.service", "v100-deadman.timer"):
         if not systemd_active(u):
             failures.append("%s not active after restart" % u)
     if failures:
-        print("emergency-clear completed with errors: " + "; ".join(failures))
+        print("emergency-clear FAILED: " + "; ".join(failures))
+        print("Inspect /var/log/v100-emergency-latest.log, /var/log/v100-guard.log and "
+              "'nvidia-smi -q -d ECC,PAGE_RETIREMENT'.")
+        print("To revert to stock instead of clearing: sudo bee-undervolt uninstall --yes && sudo reboot")
         return 2
-    print("emergency lock cleared, power cap restored to %s W, guard restarted" % cap)
+    print("emergency lock cleared; power cap restored to %s W; guard baseline refreshed; "
+          "v100-dual-protection, v100-dual-health and v100-deadman.timer active" % cap)
+    print("Next: inspect /var/log/v100-emergency-latest.log and 'nvidia-smi -q -d ECC,PAGE_RETIREMENT'.")
+    print("Then run 'sudo bee-undervolt verify' and 'sudo bee-undervolt stress --hard --seconds 300'.")
+    print("If the fault recurs at this offset, lower it with 'sudo bee-undervolt calibrate' or revert "
+          "to stock: sudo bee-undervolt uninstall --yes && sudo reboot.")
     return 0
 
 
 def cmd_uninstall(args):
     need_root()
     if not args.yes:
-        print("This disables the undervolt boot service, guard and deadman, and removes modprobe blocks.")
-        print("A reboot restores stock firmware. Re-run with --yes to proceed.")
+        print("This disables/stops the 4 boot units plus v100-deadman.service and removes the NVIDIA "
+              "modprobe block. It does NOT delete /etc/v100 config/payloads/logs.")
+        print("A reboot restores stock firmware/RAM state. Re-run with --yes to proceed:")
+        print("  sudo bee-undervolt uninstall --yes")
+        print("Manual equivalent: %s; sudo rm -f %s; sudo reboot" % (MANUAL_DISABLE_CMD, MODPROBE_BLOCK))
         return 1
-    units = ("v100-deadman.timer", "v100-deadman.service", "v100-dual-health.service",
-             "v100-dual-protection.service", "v100-vfe-undervolt.service")
     failed = []
-    for u in units:
+    for u in UNINSTALL_UNITS:
         p = run(["systemctl", "disable", "--now", u], timeout=30)
-        if p.returncode != 0 and systemd_active(u):
-            failed.append("%s (%s)" % (u, (p.stderr or p.stdout).strip()))
+        still_active = systemd_active(u)
+        still_enabled = systemd_enabled(u)
+        if still_active or still_enabled or p.returncode in (124, 127):
+            detail = (p.stderr or p.stdout or "").strip()
+            state = "active" if still_active else ""
+            if still_enabled:
+                state = (state + ", " if state else "") + "still enabled"
+            if not state:
+                state = "systemctl rc=%s" % p.returncode
+            failed.append("%s (%s%s)" % (u, state, "; " + detail if detail else ""))
+        elif p.returncode != 0:
+            print("warning: systemctl disable --now %s rc=%s (%s); unit is inactive/disabled"
+                  % (u, p.returncode, (p.stderr or p.stdout or "").strip()))
     try:
         MODPROBE_BLOCK.unlink()
     except FileNotFoundError:
@@ -2036,13 +2100,22 @@ def cmd_uninstall(args):
         failed.append("remove %s: %s" % (MODPROBE_BLOCK, e))
     if failed:
         print("uninstall completed with errors: " + "; ".join(failed))
+        print("Manual fallback: %s; sudo rm -f %s; sudo reboot" % (MANUAL_DISABLE_CMD, MODPROBE_BLOCK))
         return 2
-    print("uninstalled boot injection/guard services. Reboot to restore stock vBIOS/RAM state.")
+    print("uninstalled: disabled/stopped %d units (%s) and removed %s"
+          % (len(UNINSTALL_UNITS), ", ".join(UNINSTALL_UNITS), MODPROBE_BLOCK))
+    print("/etc/v100 (config, payloads, logs) was NOT deleted.")
+    print("Reboot now to restore stock vBIOS/RAM state; until reboot the current RAM-only override stays loaded.")
     return 0
 
 
 def cmd_persist(args):
     need_root()
+    if EMERG_LOCK.exists():
+        print("persist: guard emergency lock present (%s); refusing to enable boot units while latched. "
+              "Inspect logs/ECC and run 'sudo bee-undervolt emergency-clear' first, or revert with "
+              "'sudo bee-undervolt uninstall --yes' + reboot." % EMERG_LOCK)
+        return 2
     cfg = require_conf()
     for k, v in sorted(cfg.items()):
         if k.endswith("_PAYLOAD") and v and not Path(v).is_file():
@@ -2101,7 +2174,8 @@ def build_parser():
     ps.add_argument("--allow-busy", action="store_true")
     ps.set_defaults(func=cmd_stress)
     pa = sub.add_parser("apply", help="apply payload now via RAM registry injection")
-    pa.add_argument("--force", action="store_true")
+    pa.add_argument("--force", action="store_true",
+                    help="allow applying while GPU compute processes are active (does NOT override an emergency lock)")
     pa.set_defaults(func=cmd_apply)
     pc = sub.add_parser("calibrate",
                         help="smart VFE offset calibration: quick probes from +100 upward, back off on fault/plateau, final soak")

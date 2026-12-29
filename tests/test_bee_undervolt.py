@@ -903,5 +903,302 @@ GPU_NAME_MATCH=V100
             self.assertIn("calibrate: error:", r.stderr)
 
 
+    # ---- recovery flows (emergency-clear / uninstall / lock refusals) ----
+
+    def test_lock_refusals_apply_verify_stress_persist(self):
+        mod = self.mod
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pay = root / "gpu0.bin"
+            pay.write_bytes(b"x")
+            conf = root / "undervolt.conf"
+            conf.write_text("GPU0_BDF=0000:02:00.0\nGPU0_PAYLOAD=%s\nPOWER_CAP_W=200\n" % pay.as_posix())
+            lock = root / "emergency.lock"
+            lock.write_text("latched\n")
+            old = (mod.CONF, mod.EMERG_LOCK, mod.need_root, mod.run, mod.collect_gpus, mod.ensure_stress_bin)
+            calls = []
+
+            def fake_run(cmd, timeout=20, check=False):
+                calls.append(cmd)
+                return _ns(127, "", "should not be called")
+
+            try:
+                mod.CONF = conf
+                mod.EMERG_LOCK = lock
+                mod.need_root = lambda: None
+                mod.run = fake_run
+                mod.collect_gpus = lambda: []
+                mod.ensure_stress_bin = lambda: None
+                # apply refuses even with --force; latch is not removed
+                for force in (False, True):
+                    with self.assertRaises(SystemExit) as cm:
+                        mod.cmd_apply(types.SimpleNamespace(force=force))
+                    msg = str(cm.exception)
+                    self.assertIn("emergency lock present", msg)
+                    self.assertIn("emergency-clear", msg)
+                    self.assertIn("--force does NOT override", msg)
+                    self.assertTrue(lock.exists())
+                # verify refuses
+                with self.assertRaises(SystemExit) as cm:
+                    mod.cmd_verify(types.SimpleNamespace(save_stock=False))
+                msg = str(cm.exception)
+                self.assertIn("emergency lock present", msg)
+                self.assertIn("emergency-clear", msg)
+                self.assertIn("uninstall --yes", msg)
+                # stress refuses
+                with self.assertRaises(SystemExit) as cm:
+                    mod.cmd_stress(types.SimpleNamespace(seconds=10, hard=False, mem_mb=0, allow_busy=False))
+                msg = str(cm.exception)
+                self.assertIn("emergency lock present", msg)
+                self.assertIn("emergency-clear", msg)
+                # persist refuses
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = mod.cmd_persist(types.SimpleNamespace())
+                self.assertEqual(rc, 2)
+                self.assertIn("refusing to enable boot units while latched", buf.getvalue())
+                self.assertTrue(lock.exists())
+                self.assertEqual(calls, [])
+            finally:
+                (mod.CONF, mod.EMERG_LOCK, mod.need_root, mod.run,
+                 mod.collect_gpus, mod.ensure_stress_bin) = old
+
+    def test_status_lock_recovery_hints(self):
+        mod = self.mod
+        with tempfile.TemporaryDirectory() as td:
+            lock = Path(td) / "emergency.lock"
+            lock.write_text("fault\n")
+            old = (mod.CONF, mod.EMERG_LOCK, mod.HEARTBEAT, mod.STOCK_HASHES,
+                   mod.systemd_active, mod.collect_gpus)
+            try:
+                mod.CONF = Path(td) / "missing.conf"
+                mod.EMERG_LOCK = lock
+                mod.HEARTBEAT = Path(td) / "missing-heartbeat.json"
+                mod.STOCK_HASHES = Path(td) / "missing-hashes.json"
+                mod.systemd_active = lambda u: False
+                mod.collect_gpus = lambda: []
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = mod.cmd_status(types.SimpleNamespace())
+                out = buf.getvalue()
+                self.assertIsNone(rc)
+                self.assertIn("emergency.lock: PRESENT", out)
+                self.assertIn("/var/log/v100-emergency-latest.log", out)
+                self.assertIn("/var/log/v100-guard.log", out)
+                self.assertIn("nvidia-smi -q -d ECC,PAGE_RETIREMENT", out)
+                self.assertIn("sudo bee-undervolt emergency-clear", out)
+                self.assertIn("uninstall --yes && sudo reboot", out)
+                self.assertIn("systemctl disable --now v100-deadman.timer", out)
+            finally:
+                (mod.CONF, mod.EMERG_LOCK, mod.HEARTBEAT, mod.STOCK_HASHES,
+                 mod.systemd_active, mod.collect_gpus) = old
+
+    def _emergency_clear_fakes(self, mod, lock, restart_rc=0, recreate_lock=False):
+        calls = []
+
+        def fake_run(cmd, timeout=20, check=False):
+            calls.append(cmd)
+            if cmd[:2] == ["systemctl", "restart"] and cmd[2] == "v100-dual-protection.service":
+                if recreate_lock:
+                    lock.write_text("recreated\n")
+                return _ns(restart_rc, "", "" if restart_rc == 0 else "restart failed")
+            if cmd[:2] == ["systemctl", "is-active"]:
+                return _ns(0, "active\n", "")
+            if cmd[:2] in (["systemctl", "stop"], ["systemctl", "start"]):
+                return _ns(0, "", "")
+            if cmd and cmd[0] == mod.SMI:
+                return _ns(0, "", "")
+            return _ns(0, "", "")
+
+        return calls, fake_run
+
+    def test_emergency_clear_success_order_and_messages(self):
+        mod = self.mod
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            lock = root / "emergency.lock"
+            lock.write_text("fault\n")
+            conf = root / "undervolt.conf"
+            conf.write_text("POWER_CAP_W=200\n")
+            gpu = {"index": "0", "uuid": "GPU-aaa", "pci.bus_id": "0000:02:00.0", "name": "Tesla V100"}
+            calls, fake_run = self._emergency_clear_fakes(mod, lock)
+            old = (mod.CONF, mod.EMERG_LOCK, mod.need_root, mod.collect_gpus, mod.run, mod.time.sleep)
+            try:
+                mod.CONF = conf
+                mod.EMERG_LOCK = lock
+                mod.need_root = lambda: None
+                mod.collect_gpus = lambda: [gpu]
+                mod.run = fake_run
+                mod.time.sleep = lambda s: None
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = mod.cmd_emergency_clear(types.SimpleNamespace())
+                out = buf.getvalue()
+                self.assertEqual(rc, 0)
+                self.assertFalse(lock.exists())
+                self.assertIn("removed emergency lock", out)
+                self.assertIn("restored power cap 200 W on GPU0", out)
+                self.assertIn("guard baseline refreshed", out)
+                self.assertIn("Next: inspect /var/log/v100-emergency-latest.log", out)
+                self.assertIn("sudo bee-undervolt verify", out)
+                self.assertIn("sudo bee-undervolt uninstall --yes && sudo reboot", out)
+                self.assertIn([mod.SMI, "-i", "GPU-aaa", "--power-limit=200"], calls)
+                idx_stop_timer = calls.index(["systemctl", "stop", "v100-deadman.timer"])
+                idx_stop_health = calls.index(["systemctl", "stop", "v100-dual-health.service"])
+                idx_restart_prot = calls.index(["systemctl", "restart", "v100-dual-protection.service"])
+                idx_start_health = calls.index(["systemctl", "start", "v100-dual-health.service"])
+                idx_start_timer = calls.index(["systemctl", "start", "v100-deadman.timer"])
+                self.assertLess(idx_stop_timer, idx_stop_health)
+                self.assertLess(idx_stop_health, idx_restart_prot)
+                self.assertLess(idx_restart_prot, idx_start_health)
+                self.assertLess(idx_start_health, idx_start_timer)
+                for u in ("v100-dual-protection.service", "v100-dual-health.service", "v100-deadman.timer"):
+                    self.assertIn(["systemctl", "is-active", "--quiet", u], calls)
+            finally:
+                (mod.CONF, mod.EMERG_LOCK, mod.need_root, mod.collect_gpus, mod.run,
+                 mod.time.sleep) = old
+
+    def test_emergency_clear_failure_and_recreated_lock(self):
+        mod = self.mod
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            conf = root / "undervolt.conf"
+            conf.write_text("POWER_CAP_W=200\n")
+            gpu = {"index": "0", "uuid": "GPU-aaa", "pci.bus_id": "0000:02:00.0", "name": "Tesla V100"}
+            old = (mod.CONF, mod.EMERG_LOCK, mod.need_root, mod.collect_gpus, mod.run, mod.time.sleep)
+            try:
+                mod.CONF = conf
+                mod.need_root = lambda: None
+                mod.collect_gpus = lambda: [gpu]
+                mod.time.sleep = lambda s: None
+                # protection restart failure -> rc 2 with inspect/revert hints
+                lock = root / "lock1"
+                lock.write_text("fault\n")
+                mod.EMERG_LOCK = lock
+                _, fake_run = self._emergency_clear_fakes(mod, lock, restart_rc=1)
+                mod.run = fake_run
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = mod.cmd_emergency_clear(types.SimpleNamespace())
+                out = buf.getvalue()
+                self.assertEqual(rc, 2)
+                self.assertIn("emergency-clear FAILED", out)
+                self.assertIn("restart v100-dual-protection.service failed", out)
+                self.assertIn("v100-emergency-latest.log", out)
+                self.assertIn("uninstall --yes && sudo reboot", out)
+                # lock recreated during protection reconfigure is removed explicitly
+                lock2 = root / "lock2"
+                lock2.write_text("fault\n")
+                mod.EMERG_LOCK = lock2
+                _, fake_run2 = self._emergency_clear_fakes(mod, lock2, recreate_lock=True)
+                mod.run = fake_run2
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = mod.cmd_emergency_clear(types.SimpleNamespace())
+                self.assertEqual(rc, 0)
+                self.assertFalse(lock2.exists())
+                self.assertIn("removed emergency lock recreated during protection reconfigure", buf.getvalue())
+            finally:
+                (mod.CONF, mod.EMERG_LOCK, mod.need_root, mod.collect_gpus, mod.run,
+                 mod.time.sleep) = old
+
+    def test_uninstall_confirmation_success_and_failures(self):
+        mod = self.mod
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            modprobe = root / "zz-v100-vfe-undervolt.conf"
+            modprobe.write_text("install nvidia-drm /bin/true\n")
+            old = (mod.MODPROBE_BLOCK, mod.need_root, mod.run)
+            try:
+                mod.MODPROBE_BLOCK = modprobe
+                mod.need_root = lambda: None
+                calls = []
+
+                def fake_run_ok(cmd, timeout=20, check=False):
+                    calls.append(cmd)
+                    if cmd[:2] == ["systemctl", "is-active"]:
+                        return _ns(3, "inactive\n", "")
+                    if cmd[:2] == ["systemctl", "is-enabled"]:
+                        return _ns(1, "disabled\n", "")
+                    if cmd[:2] == ["systemctl", "disable"]:
+                        return _ns(0, "", "")
+                    return _ns(0, "", "")
+
+                mod.run = fake_run_ok
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = mod.cmd_uninstall(types.SimpleNamespace(yes=False))
+                self.assertEqual(rc, 1)
+                self.assertTrue(modprobe.exists())
+                self.assertIn("sudo bee-undervolt uninstall --yes", buf.getvalue())
+                self.assertIn("Manual equivalent", buf.getvalue())
+                self.assertEqual(calls, [])
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = mod.cmd_uninstall(types.SimpleNamespace(yes=True))
+                out = buf.getvalue()
+                self.assertEqual(rc, 0)
+                self.assertFalse(modprobe.exists())
+                self.assertIn("uninstalled: disabled/stopped 5 units", out)
+                self.assertIn("/etc/v100 (config, payloads, logs) was NOT deleted.", out)
+                self.assertIn("Reboot now to restore stock", out)
+                disabled = [c[3] for c in calls if c[:2] == ["systemctl", "disable"]]
+                self.assertEqual(disabled, list(mod.UNINSTALL_UNITS))
+                self.assertEqual(len(mod.UNINSTALL_UNITS), 5)
+                # unit still enabled after disable -> rc 2 with manual fallback hint
+                modprobe.write_text("x\n")
+
+                def fake_run_still_enabled(cmd, timeout=20, check=False):
+                    if cmd[:2] == ["systemctl", "is-active"]:
+                        return _ns(3, "inactive\n", "")
+                    if cmd[:2] == ["systemctl", "is-enabled"]:
+                        if cmd[2] == "v100-dual-health.service":
+                            return _ns(0, "enabled\n", "")
+                        return _ns(1, "disabled\n", "")
+                    return _ns(0, "", "")
+
+                mod.run = fake_run_still_enabled
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = mod.cmd_uninstall(types.SimpleNamespace(yes=True))
+                out = buf.getvalue()
+                self.assertEqual(rc, 2)
+                self.assertIn("uninstall completed with errors", out)
+                self.assertIn("v100-dual-health.service", out)
+                self.assertIn("still enabled", out)
+                self.assertIn("Manual fallback: sudo systemctl disable --now", out)
+                # still-active unit also fails
+                modprobe.write_text("x\n")
+
+                def fake_run_still_active(cmd, timeout=20, check=False):
+                    if cmd[:2] == ["systemctl", "is-active"]:
+                        if cmd[3] == "v100-deadman.timer":
+                            return _ns(0, "active\n", "")
+                        return _ns(3, "inactive\n", "")
+                    if cmd[:2] == ["systemctl", "is-enabled"]:
+                        return _ns(1, "disabled\n", "")
+                    return _ns(0, "", "")
+
+                mod.run = fake_run_still_active
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = mod.cmd_uninstall(types.SimpleNamespace(yes=True))
+                self.assertEqual(rc, 2)
+                self.assertIn("v100-deadman.timer (active", buf.getvalue())
+                # modprobe removal failure -> rc 2
+                if modprobe.exists():
+                    modprobe.unlink()
+                modprobe.mkdir()
+                mod.run = fake_run_ok
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = mod.cmd_uninstall(types.SimpleNamespace(yes=True))
+                self.assertEqual(rc, 2)
+                self.assertIn("remove", buf.getvalue())
+                modprobe.rmdir()
+            finally:
+                mod.MODPROBE_BLOCK, mod.need_root, mod.run = old
+
+
 if __name__ == "__main__":
     unittest.main()

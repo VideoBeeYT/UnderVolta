@@ -2,9 +2,33 @@
 
 **RAM-only VFE undervolt for NVIDIA Tesla V100 (all form factors) and Tesla V100S (sm_70 GV100): lower power and heat at stock clocks, with no physical vBIOS flash writes and no shipped firmware.**
 
+**Support this project:** Please click **Star** and **Watch** on this repository so it ranks higher on GitHub and gets recommended to more people. That's the least you can do to support my work!
+
 ![UnderVolta](assets/undervolta.png)
 
 *Part of the upcoming BeeFast ecosystem.*
+
+## If something goes wrong (recovery quick start)
+
+**Don't panic: UnderVolta never flashes your GPU's SPI flash.** It only writes
+a RAM override into the NVIDIA driver registry (`vbios=`); `rmmod nvidia` or a
+reboot removes it and the card boots stock. Persisted mode re-applies at boot,
+so disable the boot services first if you want stock back. The guard is
+designed to stop work and stay up (no auto poweroff) and save a snapshot.
+
+| Symptom | Do this first |
+| --- | --- |
+| GPU fault / guard latch (`emergency.lock: PRESENT`) | Read `/var/log/v100-guard.log`, `/var/log/v100-emergency-latest.log`, `nvidia-smi -q -d ECC,PAGE_RETIREMENT`; lower offset or revert if real, then `sudo bee-undervolt emergency-clear` |
+| `verify` mismatch or `stress` failure | Stop; back off that card's offset or `sudo bee-undervolt uninstall --yes && sudo reboot`; never keep testing a failing offset |
+| Crash/hang during stress | Reboot; the RAM override is gone (if persisted, disable the vfe service in rescue mode if it hangs again) |
+| GPU fell off bus / Xid 79 / `nvidia-smi` sees no GPU | Shut down, AC-off cold power cycle 20-30 s, check power/risers/cooling; if persistent on stock, contact vendor |
+| Boot/driver problems | SSH/tty or GRUB `systemd.unit=rescue.target`; disable the boot units, `rm -f /etc/modprobe.d/zz-v100-vfe-undervolt.conf`, reboot |
+| Full revert to stock | `sudo bee-undervolt uninstall --yes && sudo reboot` (cold power cycle if GPU still unhealthy) |
+
+Do **not** run `nvflash`/write the SPI flash, disable ECC to hide errors, ignore
+Xid/ECC/retired-page faults, overclock HBM, or repeatedly stress a failing
+offset. Full panic-free guide with exact commands and expected outputs:
+[docs/RECOVERY.md](docs/RECOVERY.md).
 
 ## Measured results (our rig only)
 
@@ -235,7 +259,7 @@ The flash is never modified, so a reboot always restores stock firmware.
 
 ## Docs
 
-[AGENTS.md](AGENTS.md) (agent playbook) - [docs/TECHNICAL.md](docs/TECHNICAL.md) (mechanism, calibration, guard, validation, history note) - [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) (common errors) - [payloads/README.md](payloads/README.md) (dumping vBIOS, payload format, build tool, reference hashes, history note)
+[AGENTS.md](AGENTS.md) (agent playbook) - [docs/RECOVERY.md](docs/RECOVERY.md) (if something goes wrong: safe recovery, rescue/stock restore, verification) - [docs/TECHNICAL.md](docs/TECHNICAL.md) (mechanism, calibration, guard, validation, history note) - [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) (common errors) - [payloads/README.md](payloads/README.md) (dumping vBIOS, payload format, build tool, reference hashes, history note)
 
 ## Credits
 

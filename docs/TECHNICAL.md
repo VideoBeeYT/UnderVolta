@@ -309,7 +309,7 @@ sudo bee-undervolt uninstall --yes
 sudo reboot
 ```
 
-`uninstall` disables and stops `v100-vfe-undervolt.service`, `v100-dual-protection.service`, `v100-dual-health.service`, `v100-deadman.timer` (and `v100-deadman.service`), and removes `/etc/modprobe.d/zz-v100-vfe-undervolt.conf`. Because injection is RAM-only, a reboot or module reload returns to stock firmware. Physical SPI flash is never modified by this repository.
+`uninstall` disables and stops `v100-vfe-undervolt.service`, `v100-dual-protection.service`, `v100-dual-health.service`, `v100-deadman.timer` (and `v100-deadman.service`), and removes `/etc/modprobe.d/zz-v100-vfe-undervolt.conf`. Because injection is RAM-only, a reboot or module reload returns to stock firmware. Physical SPI flash is never modified by this repository. For panic-free emergency recovery (emergency latch, rescue-mode commands, cold power cycle, post-recovery verification, and what not to do), see [RECOVERY.md](RECOVERY.md).
 
 ## 8. One-command installer, autoconfig and CLI
 

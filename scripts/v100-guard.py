@@ -862,6 +862,42 @@ def configure():
     fan_full()
 
 
+def reset_baseline():
+    """Refresh baseline from current GPU/ECC/Xid state without clearing a latch.
+
+    Refuses while /run/v100-guard/emergency.lock exists: clearing a fault latch
+    requires inspecting logs and using `sudo bee-undervolt emergency-clear`.
+    Does not restart services automatically; caller restarts health if running.
+    """
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    if EMERG_LOCK.exists():
+        try:
+            why = EMERG_LOCK.read_text(errors="replace").strip()
+        except Exception:
+            why = "fault latched"
+        log("reset-baseline REFUSED: emergency lock present: %s" % why)
+        print("ERROR: emergency lock present (%s): %s\n"
+              "Inspect /var/log/v100-emergency-latest.log and /var/log/v100-guard.log, fix the cause, then run:\n"
+              "  sudo bee-undervolt emergency-clear\n"
+              "or revert to stock with 'sudo bee-undervolt uninstall --yes' and reboot. "
+              "--reset-baseline never clears a fault latch." % (EMERG_LOCK, why), file=sys.stderr)
+        return 2
+    log("reset-baseline: refreshing baseline from current GPU/ECC/Xid state")
+    configure()
+    if EMERG_LOCK.exists():
+        return 2
+    try:
+        base = json.loads(BASELINE.read_text())
+        if base.get("standby"):
+            print("Baseline is in STANDBY: %s" % base.get("reason", "GPUs unavailable"))
+            return 1
+    except Exception:
+        pass
+    print("Baseline refreshed from current GPU state. If v100-dual-health.service is running, restart it to load the new baseline:\n"
+          "  sudo systemctl restart v100-dual-health.service")
+    return 0
+
+
 def write_heartbeat(payload):
     tmp = STATE_DIR / "heartbeat.json.tmp"
     text = __import__("json").dumps(payload)
@@ -897,6 +933,8 @@ def main():
     if sys.argv[1:] and sys.argv[1] == "--configure":
         configure()
         return
+    if sys.argv[1:] and sys.argv[1] == "--reset-baseline":
+        sys.exit(reset_baseline())
     if sys.argv[1:] and sys.argv[1] == "--dry-run":
         print("UnderVolta guard dry-run (no GPU calls, no files written)")
         print("config: %s" % CONF_PATH)
@@ -926,7 +964,7 @@ def main():
         print("ECC any error / retired page / ECC mode fault / NVRM Xid / telemetry fail / temp >= %d C -> snapshot + emergency stop (GPU work halted, caps lowered, host stays up)" % TEMP_SHUTDOWN)
         return
     if sys.argv[1:] and sys.argv[1] in ("-h", "--help"):
-        print("usage: v100-guard.py [--configure | --dry-run | --emergency [reason] | --emergency-test [reason]]")
+        print("usage: v100-guard.py [--configure | --reset-baseline | --dry-run | --emergency [reason] | --emergency-test [reason]]")
         return
     if sys.argv[1:] and sys.argv[1].startswith("-") and sys.argv[1] not in ("--emergency", "--emergency-test"):
         print("v100-guard.py: unknown option %s (try --help)" % sys.argv[1], file=sys.stderr)
