@@ -24,7 +24,7 @@ Tensor Core, FP64 and HBM hashes match stock; ECC and retired pages stay 0/0. De
 - Installs a boot guard and deadman: 100 ms ECC watcher, thermal/Xid/power monitoring, emergency latch with no auto poweroff.
 - Installs the `bee-undervolt` CLI (historical command name; the project is UnderVolta) for setup, status, hashes, and stress testing.
 
-![Passive dual-slot Tesla V100 PCIe with RAM-only undervolt callouts](assets/v100-gpu.png)
+![Tesla V100 showcase with UnderVolta benefits](assets/v100-gpu.png)
 
 ## Install (one command)
 

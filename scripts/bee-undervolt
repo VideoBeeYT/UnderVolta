@@ -172,7 +172,7 @@ def collect_gpus():
 def ecc_state(gpus=None):
     fields = ("index,ecc.errors.corrected.volatile.total,ecc.errors.uncorrected.volatile.total,"
               "ecc.errors.corrected.aggregate.total,ecc.errors.uncorrected.aggregate.total,"
-              "retired_pages.single_bit_ecc.count,retired_pages.double_bit_ecc.count,retired_pages.pending")
+              "retired_pages.single_bit_ecc.count,retired_pages.double_bit.count,retired_pages.pending")
     p = run([SMI, "--query-gpu=" + fields, "--format=csv,noheader,nounits"], timeout=8)
     st = {}
     for line in p.stdout.strip().splitlines():

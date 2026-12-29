@@ -142,7 +142,7 @@ ECC_WATCH_FIELDS = (
     "ecc.errors.corrected.aggregate.register_file,ecc.errors.uncorrected.aggregate.register_file,"
     "ecc.errors.corrected.aggregate.l1_cache,ecc.errors.uncorrected.aggregate.l1_cache,"
     "ecc.errors.corrected.aggregate.l2_cache,ecc.errors.uncorrected.aggregate.l2_cache,"
-    "retired_pages.single_bit_ecc.count,retired_pages.double_bit_ecc.count,retired_pages.pending,"
+    "retired_pages.single_bit_ecc.count,retired_pages.double_bit.count,retired_pages.pending,"
     "ecc.mode.current,ecc.mode.pending"
 )
 stop_event = threading.Event()

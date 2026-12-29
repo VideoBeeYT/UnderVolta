@@ -2,7 +2,7 @@
 """Generate UnderVolta visual assets (deterministic PIL drawings, ASCII text only).
 
 Outputs:
-  assets/v100-gpu.png      Tesla V100 illustration + RAM-only / HBM / guard callouts
+  assets/v100-gpu.png      Tesla V100 showcase + RAM-only / HBM / guard callouts
   assets/install-flow.png  one-command install pipeline
   assets/guard-flow.png    boot guard + deadman architecture
   assets/stress-matrix.png verify hashes + hard stress phases + safety envelope
@@ -361,25 +361,23 @@ def _hex_points(cx, cy, r):
 def make_gpu():
     c = Canvas(1600, 1000, grid=True)
     c.header("Tesla V100, undervolted",
-             "Passive dual-slot Tesla V100 PCIe (16 GB, sm_70) with RAM-only VFE undervolt",
+             "Same 1380 MHz clock. Less power. No flash writes.",
              [("NO FLASH WRITES", GREEN), ("STOCK 1380 MHz", BLUE), ("HBM 877 MHz", AMBER)],
              title_size=60)
 
     # ---------------- left illustration card ----------------
     cx0, cy0, cw, ch = 60, 192, 900, 600
     c.rrect(cx0, cy0, cw, ch, fill=CARD, outline=BORDER, r=24)
-    c.text(cx0 + 28, cy0 + 20, "Passive dual-slot Tesla V100 PCIe", 28, "bold")
-    c.text(cx0 + 28, cy0 + 58,
-           "Champagne rail trim, black fin stack, silver bracket, 8-pin power",
-           15.5, "regular", MUTED)
-    # small mark
+    # subtle inner glow behind the card
+    c.d.ellipse([c.sc(170), c.sc(280), c.sc(840), c.sc(660)], fill=(20, 35, 58))
+    # small brand mark
     bw = c.text_w("Built for BeeFast", 13.5, "bold")
-    c.text(932, 216, "Built for BeeFast", 13.5, "bold", AMBER, anchor="ra")
-    c.text(932 - bw - 14, 216, "UnderVolta  |", 13.5, "bold", BLUE, anchor="ra")
+    c.text(932, 218, "Built for BeeFast", 13.5, "bold", AMBER, anchor="ra")
+    c.text(932 - bw - 14, 218, "UnderVolta  |", 13.5, "bold", BLUE, anchor="ra")
 
-    # ---------------- shadows and rear dual-slot slab ----------------
-    c.d.ellipse([c.sc(92), c.sc(602), c.sc(898), c.sc(662)], fill=(11, 20, 35))
-    c.rrect(136, 302, 752, 306, fill=(8, 11, 18), outline=(30, 36, 48), r=16)
+    # ---------------- soft shadow + rear dual-slot slab ----------------
+    c.d.ellipse([c.sc(110), c.sc(612), c.sc(890), c.sc(672)], fill=(11, 20, 35))
+    c.rrect(136, 300, 752, 308, fill=(8, 11, 18), outline=(30, 36, 48), r=14)
 
     # ---------------- PCB edge tab + gold PCIe x16 fingers ----------------
     c.rrect(178, 584, 270, 58, fill=(17, 44, 40), outline=(30, 74, 64), r=4, width=1.5)
@@ -389,114 +387,106 @@ def make_gpu():
         if 318 <= fx <= 330:
             fx += 3.0
             continue
-        vgrad_rrect(c, fx, 598, 4.6, 38, (244, 212, 112), (168, 132, 52), r=1.2)
-        c.line(fx + 0.8, 600, fx + 0.8, 634, (255, 236, 164), 0.9)
+        vgrad_rrect(c, fx, 598, 4.2, 38, (236, 204, 106), (158, 124, 48), r=1.0)
+        c.line(fx + 0.8, 600, fx + 0.8, 634, (250, 230, 156), 0.7)
         fx += 7.5
     c.rrect(316, 592, 16, 48, fill=(12, 30, 28), r=2, width=1)
     c.line(172, 641.5, 456, 641.5, (10, 16, 26), 3)
 
-    # ---------------- 8-pin power connector on top edge ----------------
-    vgrad_rrect(c, 742, 240, 92, 60, (48, 54, 66), (20, 24, 32), r=9, outline=(78, 88, 106), width=2)
-    c.rrect(748, 246, 80, 5, fill=(74, 84, 102), r=2.5, width=1)
-    for col_i in range(4):
-        for row_i in range(2):
-            px = 758 + col_i * 19.5
-            py = 261 + row_i * 19.5
-            c.rrect(px, py, 12, 12, fill=(8, 10, 15), outline=(92, 102, 120), r=2.5, width=1)
-            c.rrect(px + 3, py + 3, 6, 6, fill=(152, 126, 78), r=1.2, width=1)
-    c.text(842, 263, "8-pin", 12.5, "bold", MUTED)
-
     # ---------------- front shroud ----------------
-    vgrad_rrect(c, 128, 292, 756, 306, (42, 47, 58), (14, 17, 23), r=16, outline=(64, 72, 88), width=2.2)
+    vgrad_rrect(c, 128, 290, 756, 310, (46, 51, 62), (13, 16, 22), r=14, outline=(62, 70, 86), width=2.0)
     # top/bottom subtle edge sheen
-    c.line(152, 297.5, 860, 297.5, (88, 98, 118), 1.4)
-    c.line(152, 592.5, 860, 592.5, (8, 10, 14), 2)
+    c.line(150, 295.0, 862, 295.0, (94, 104, 124), 1.2)
+    c.line(150, 594.5, 862, 594.5, (8, 10, 14), 2)
 
     # ---------------- champagne-gold accent bars along both long sides ----------------
-    bar_x, bar_w, bar_h = 136, 738, 24
-    top_y, bot_y = 302, 564
+    bar_x, bar_w, bar_h = 142, 728, 17
+    top_y, bot_y = 306, 570
     for by in (top_y, bot_y):
-        vgrad_rrect(c, bar_x, by, bar_w, bar_h, (248, 230, 190), (146, 118, 72), r=7,
-                    outline=(96, 78, 46), width=1.4)
-        c.line(bar_x + 8, by + 4.2, bar_x + bar_w - 8, by + 4.2, (255, 244, 214), 1.6)
-        c.line(bar_x + 8, by + bar_h - 4.2, bar_x + bar_w - 8, by + bar_h - 4.2, (122, 96, 56), 1.4)
+        vgrad_rrect(c, bar_x, by, bar_w, bar_h, (226, 204, 158), (138, 110, 66), r=4,
+                    outline=(92, 74, 44), width=1.2)
+        c.line(bar_x + 8, by + 3.0, bar_x + bar_w - 8, by + 3.0, (248, 234, 196), 1.3)
+        c.line(bar_x + 8, by + bar_h - 3.2, bar_x + bar_w - 8, by + bar_h - 3.2, (112, 88, 50), 1.1)
         # brushed metal micro-lines
-        for k in range(3):
-            yy = by + 8 + k * 4.2
-            c.line(bar_x + 24, yy, bar_x + bar_w - 24, yy, (214, 188, 134), 0.7)
+        for k in range(2):
+            yy = by + 7.0 + k * 3.4
+            c.line(bar_x + 26, yy, bar_x + bar_w - 26, yy, (194, 168, 116), 0.6)
         # recessed screws near ends
-        for sx in (bar_x + 17, bar_x + bar_w - 17):
-            c.circle(sx, by + bar_h / 2.0, 4.2, fill=(68, 53, 30), outline=(240, 220, 172), width=1)
-            c.line(sx - 2.2, by + bar_h / 2.0, sx + 2.2, by + bar_h / 2.0, (196, 168, 112), 1.1)
+        for sx in (bar_x + 16, bar_x + bar_w - 16):
+            c.circle(sx, by + bar_h / 2.0, 3.2, fill=(64, 50, 28), outline=(226, 206, 160), width=0.8)
+            c.line(sx - 1.8, by + bar_h / 2.0, sx + 1.8, by + bar_h / 2.0, (184, 158, 104), 1.0)
     # NVIDIA wordmark on the lower champagne bar
-    c.text(792, bot_y + bar_h / 2.0 - 1, "NVIDIA", 16.5, "bold", (22, 19, 13), anchor="mm")
+    c.text(800, bot_y + bar_h / 2.0 - 0.5, "NVIDIA", 14.5, "bold", (24, 20, 14), anchor="mm")
 
     # ---------------- recessed black fin stack (center) ----------------
-    fx0, fy0, fw, fh = 206, 326, 664, 238
-    c.rrect(fx0, fy0, fw, fh, fill=(7, 9, 13), outline=(46, 52, 64), r=7, width=1.6)
-    n_fins = 74
+    fx0, fy0, fw, fh = 210, 330, 654, 226
+    c.rrect(fx0, fy0, fw, fh, fill=(6, 8, 12), outline=(42, 48, 60), r=6, width=1.4)
+    n_fins = 80
     pitch = fw / float(n_fins)
     for i in range(n_fins):
         fx = fx0 + 2 + i * pitch
-        f_w = max(2.5, pitch * 0.62)
-        vgrad_rrect(c, fx, fy0 + 4, f_w, fh - 8, (66, 73, 86), (23, 27, 34), r=1.6)
-        c.line(fx + 0.7, fy0 + 8, fx + 0.7, fy0 + fh - 8, (104, 114, 132), 1.0)
-        c.line(fx + f_w - 0.8, fy0 + 8, fx + f_w - 0.8, fy0 + fh - 8, (7, 9, 13), 1.2)
+        f_w = max(2.2, pitch * 0.56)
+        vgrad_rrect(c, fx, fy0 + 4, f_w, fh - 8, (54, 60, 73), (18, 22, 29), r=1.2)
+        c.line(fx + 0.6, fy0 + 8, fx + 0.6, fy0 + fh - 8, (86, 95, 112), 0.8)
+        c.line(fx + f_w - 0.7, fy0 + 8, fx + f_w - 0.7, fy0 + fh - 8, (6, 8, 12), 1.0)
     # recess inner shadow
-    c.rrect(fx0 + 1, fy0 + 1, fw - 2, 8, fill=(8, 10, 15), r=4, width=1)
-    c.rrect(fx0 + 1, fy0 + fh - 10, fw - 2, 9, fill=(8, 10, 15), r=4, width=1)
+    c.rrect(fx0 + 1, fy0 + 1, fw - 2, 7, fill=(7, 9, 14), r=3, width=1)
+    c.rrect(fx0 + 1, fy0 + fh - 9, fw - 2, 8, fill=(7, 9, 14), r=3, width=1)
+    # soft diagonal sheen across the fins
+    for k in range(3):
+        yy = fy0 + 40 + k * 60
+        c.line(fx0 + 12, yy + 34, fx0 + fw - 12, yy - 34, (70, 78, 96), 0.6)
     # cross braces over fin stack
-    for bx in (426, 688):
-        vgrad_rrect(c, bx, fy0 + 1, 9, fh - 2, (48, 54, 66), (19, 22, 29), r=2, outline=(72, 80, 96), width=1)
-        c.circle(bx + 4.5, fy0 + 18, 2.2, fill=(18, 22, 30), outline=(96, 106, 124), width=0.9)
-        c.circle(bx + 4.5, fy0 + fh - 18, 2.2, fill=(18, 22, 30), outline=(96, 106, 124), width=0.9)
+    for bx in (424, 690):
+        vgrad_rrect(c, bx, fy0 + 1, 8, fh - 2, (42, 48, 60), (17, 20, 27), r=2, outline=(66, 74, 90), width=0.8)
+        c.circle(bx + 4.0, fy0 + 16, 2.0, fill=(16, 20, 28), outline=(88, 98, 116), width=0.8)
+        c.circle(bx + 4.0, fy0 + fh - 16, 2.0, fill=(16, 20, 28), outline=(88, 98, 116), width=0.8)
 
     # ---------------- vertical black band with TESLA lettering ----------------
-    band_x, band_w = 136, 68
-    vgrad_rrect(c, band_x, 326, band_w, 238, (30, 34, 43), (11, 13, 18), r=5,
-                outline=(58, 64, 78), width=1.4)
-    c.line(band_x + 4, 330, band_x + 4, 560, (224, 198, 146), 1.4)
-    c.line(band_x + band_w - 4, 330, band_x + band_w - 4, 560, (224, 198, 146), 1.4)
-    rotated_text(c, band_x + band_w / 2.0, 445, "TESLA", "bold", 27, (236, 218, 174),
-                 angle=-90, shadow=(6, 8, 12), sh_off=(1.4, 1.4))
+    band_x, band_w = 142, 64
+    vgrad_rrect(c, band_x, fy0, band_w, fh, (28, 32, 41), (10, 12, 17), r=4,
+                outline=(54, 60, 74), width=1.2)
+    c.line(band_x + 4, fy0 + 4, band_x + 4, fy0 + fh - 4, (210, 186, 136), 1.1)
+    c.line(band_x + band_w - 4, fy0 + 4, band_x + band_w - 4, fy0 + fh - 4, (210, 186, 136), 1.1)
+    rotated_text(c, band_x + band_w / 2.0, fy0 + fh / 2.0, "TESLA", "bold", 26, (228, 208, 164),
+                 angle=-90, shadow=(6, 8, 12), sh_off=(1.2, 1.2))
 
     # ---------------- right end cap details ----------------
-    for i in range(4):
-        c.rrect(868, 336 + i * 52, 8, 30, fill=(8, 10, 14), outline=(44, 50, 62), r=2.5, width=0.9)
+    for i in range(3):
+        c.rrect(870, 350 + i * 62, 7, 34, fill=(8, 10, 14), outline=(42, 48, 60), r=2.5, width=0.8)
 
     # ---------------- silver dual-slot PCIe bracket ----------------
     # rear slot plate
-    vgrad_rrect(c, 80, 282, 16, 368, (152, 162, 176), (78, 88, 102), r=4, outline=(186, 196, 208), width=1.3, horizontal=True)
+    vgrad_rrect(c, 82, 280, 15, 370, (144, 154, 168), (72, 82, 96), r=4, outline=(176, 186, 198), width=1.2, horizontal=True)
     for i in range(3):
-        c.circle(88, 320 + i * 140, 3.2, fill=(22, 28, 38))
+        c.circle(89.5, 318 + i * 140, 3.0, fill=(22, 28, 38))
     # front full-height plate
-    vgrad_rrect(c, 96, 270, 36, 378, (176, 186, 200), (86, 96, 112), r=4, outline=(214, 222, 232), width=1.4, horizontal=True)
-    c.line(99, 278, 99, 640, (238, 244, 252), 1.2)
-    c.line(129, 278, 129, 640, (110, 122, 140), 1.3)
+    vgrad_rrect(c, 97, 268, 35, 382, (172, 182, 196), (82, 92, 108), r=4, outline=(206, 214, 224), width=1.3, horizontal=True)
+    c.line(100, 276, 100, 642, (232, 238, 246), 1.1)
+    c.line(129, 276, 129, 642, (104, 116, 134), 1.2)
     # top / bottom flanges
-    vgrad_rrect(c, 130, 270, 26, 16, (190, 198, 210), (118, 128, 144), r=3, outline=(212, 220, 230), width=1.2)
-    c.circle(146, 278, 3.4, fill=(18, 24, 34), outline=(218, 226, 236), width=1)
-    vgrad_rrect(c, 130, 628, 18, 18, (170, 180, 194), (96, 106, 122), r=3, outline=(204, 212, 224), width=1.2)
-    c.circle(139, 637, 3.2, fill=(18, 24, 34), outline=(214, 222, 232), width=1)
-    # geometric hexagonal / triangular perforation cutouts
-    for col_i, hx in enumerate((106, 121)):
+    vgrad_rrect(c, 130, 268, 24, 15, (184, 192, 204), (112, 122, 138), r=3, outline=(204, 212, 222), width=1.1)
+    c.circle(145, 275.5, 3.0, fill=(18, 24, 34), outline=(210, 218, 228), width=0.9)
+    vgrad_rrect(c, 130, 630, 17, 17, (164, 174, 188), (90, 100, 116), r=3, outline=(196, 204, 216), width=1.1)
+    c.circle(138.5, 638.5, 2.8, fill=(18, 24, 34), outline=(206, 214, 224), width=0.9)
+    # geometric hexagonal perforation cutouts
+    for col_i, hx in enumerate((106, 122)):
         for row_i in range(14):
-            hy = 306 + row_i * 21 + (10 if col_i == 1 else 0)
-            if hy > 604:
+            hy = 304 + row_i * 21 + (10 if col_i == 1 else 0)
+            if hy > 606:
                 continue
-            pts = _hex_points(hx, hy, 5.0)
+            pts = _hex_points(hx, hy, 4.8)
             c.poly(pts, fill=(12, 18, 28))
-            # subtle bright lower edge and dark inner rim
-            lip = [(hx - 5.0, hy), (hx - 2.5, hy + 4.3), (hx + 2.5, hy + 4.3), (hx + 5.0, hy)]
-            c.line(lip[0][0], lip[0][1], lip[1][0], lip[1][1], (224, 232, 242), 0.9)
-            c.line(lip[1][0], lip[1][1], lip[2][0], lip[2][1], (224, 232, 242), 0.9)
-            c.line(lip[2][0], lip[2][1], lip[3][0], lip[3][1], (224, 232, 242), 0.9)
+            lip = [(hx - 4.8, hy), (hx - 2.4, hy + 4.1), (hx + 2.4, hy + 4.1), (hx + 4.8, hy)]
+            c.line(lip[0][0], lip[0][1], lip[1][0], lip[1][1], (214, 222, 232), 0.8)
+            c.line(lip[1][0], lip[1][1], lip[2][0], lip[2][1], (214, 222, 232), 0.8)
+            c.line(lip[2][0], lip[2][1], lip[3][0], lip[3][1], (214, 222, 232), 0.8)
     for row_i in range(6):
-        c.poly(_hex_points(88, 304 + row_i * 58, 3.4), fill=(18, 24, 34))
-    c.line(96, 648, 132, 648, (10, 14, 22), 2)
+        c.poly(_hex_points(89.5, 304 + row_i * 58, 3.2), fill=(18, 24, 34))
+    c.line(97, 650, 132, 650, (10, 14, 22), 2)
 
-    # ---------------- small callout chips inside card ----------------
-    ly = 682
+    # ---------------- small benefit chips inside card ----------------
+    ly = 686
     w1 = c.pill(88, ly, "RAM-only VBIOS override", BLUE, h=34, size=14.5)
     w2 = c.pill(88 + w1 + 14, ly, "HBM stays stock 877 MHz", GREEN, h=34, size=14.5)
     c.pill(88 + w1 + w2 + 28, ly, "ECC + guard", AMBER, h=34, size=14.5)
