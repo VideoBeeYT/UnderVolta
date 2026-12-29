@@ -71,8 +71,8 @@ d.polygon([(sc(cx + 4), sc(cy - 20)), (sc(cx - 13), sc(cy + 3)), (sc(cx - 1), sc
           fill=AMBER)
 
 text(136, 38, "UnderVolta", F_TITLE, TEXT)
-text(140, 132, "RAM-only VFE undervolt for Tesla V100 (sm_70)", F_SUB, MUTED)
-_chips = [("NO FLASH WRITES", GREEN), ("STOCK 1380 MHz", BLUE), ("ECC + GUARD", AMBER)]
+text(140, 132, "RAM-only VFE undervolt for Tesla V100 and V100S (sm_70)", F_SUB, MUTED)
+_chips = [("NO FLASH WRITES", GREEN), ("V100: 1380 MHz", BLUE), ("ECC + GUARD", AMBER)]
 _cw = [d.textlength(lbl, font=F_TINY) / S + 28 for lbl, _ in _chips]
 _cx = W - 60 - sum(_cw) - 12 * (len(_chips) - 1)
 for (lbl, col), w in zip(_chips, _cw):
@@ -103,7 +103,7 @@ px, py, pw, ph = 60, 382, 930, 438
 rrect(px, py, pw, ph, fill=CARD, outline=BORDER, r=20)
 text(px + 28, py + 22, "Power vs VFE curve offset", F_H2, TEXT)
 text(px + 28, py + 62, "Our 2 cards: SM 1380 MHz locked, HBM 877 MHz, 200 W cap, 85% fans", F_SMALL, MUTED)
-text(px + 28, py + 88, "Default +100; +300 short test only: GPU1 failed 300 s soak (Xid 172/48)", F_AXIS, AMBER)
+text(px + 28, py + 88, "Default +100; GPU0 stayed +200; GPU1 failed +300 300 s soak (Xid 172/48)", F_AXIS, AMBER)
 # legend
 lx = px + 618
 d.line([(sc(lx), sc(py + 31)), (sc(lx + 28), sc(py + 31))], fill=BLUE, width=sc(3))

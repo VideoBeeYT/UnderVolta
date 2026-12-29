@@ -136,6 +136,104 @@ def make_synthetic_rom(prefix=0xA00, trailer=True, device=0x1DB4, vbios="88.00.4
     return blob
 
 
+def make_synthetic_v100s_rom(vfe_version=0x30, clock_version=0x10, device=0x1DF6,
+                             vbios="88.00.98.00.01", product=b"Tesla V100S-PCIE-32GB",
+                             board=b"GV100 PG500 SKU 450 VGA VBIOS"):
+    """Synthetic Tesla V100S-shaped dump with different image/table offsets, root and slot."""
+    prefix = 0xA00
+    legacy_size = 0x800
+    efi_size = 0x600
+    data_size = 0x3000
+    trailer_size = 0x400
+    legacy_start = prefix
+    efi_start = legacy_start + legacy_size
+    data_start = efi_start + efi_size
+    trailer_start = data_start + data_size
+    total = trailer_start + trailer_size
+    blob = bytearray(total)
+    blob[0:4] = b"NVGI"
+
+    def put_header(start, magic, vendor, dev, blocks, typ, last):
+        hdr_off = 0x40
+        hdr = start + hdr_off
+        struct.pack_into("<H", blob, start + 0x18, hdr_off)
+        blob[hdr:hdr + 4] = magic
+        struct.pack_into("<HHHH", blob, hdr + 4, vendor, dev, 0, 0x18)
+        struct.pack_into("<H", blob, hdr + 0x10, blocks)
+        blob[hdr + 0x14] = typ
+        blob[hdr + 0x15] = 0x80 if last else 0
+
+    def data_raw(off_in_data):
+        return legacy_size + off_in_data
+
+    blob[legacy_start:legacy_start + 2] = b"\x55\xaa"
+    put_header(legacy_start, b"PCIR", 0x10DE, device, legacy_size // 512, 0x00, False)
+    ver_text = ("Version %s \r\n\x00" % vbios).encode("ascii")
+    blob[legacy_start + 0x420:legacy_start + 0x420 + len(ver_text)] = ver_text
+    blob[legacy_start + 0x480:legacy_start + 0x480 + len(product) + 1] = product + b"\x00"
+    blob[legacy_start + 0x520:legacy_start + 0x520 + len(board) + 1] = board + b"\x00"
+
+    bit = legacy_start + 0x100
+    blob[bit:bit + 4] = b"\xff\xb8BIT\x00"
+    blob[bit + 8], blob[bit + 9], blob[bit + 10] = 12, 6, 2
+    c_data_off, p_data_off = 0x200, 0x280
+    blob[bit + 12:bit + 18] = struct.pack("<BBHH", ord("C"), 2, 0x40, c_data_off)
+    blob[bit + 18:bit + 24] = struct.pack("<BBHH", ord("P"), 2, 0x40, p_data_off)
+    blob[bit + 11] = (-(sum(blob[bit:bit + 11]) & 0xFF)) & 0xFF
+    struct.pack_into("<I", blob, legacy_start + c_data_off + 0x0C, data_raw(0x600))   # clkprog
+    struct.pack_into("<I", blob, legacy_start + p_data_off + 0x20, data_raw(0x1200))  # VFE
+
+    blob[efi_start:efi_start + 2] = b"\x55\xaa"
+    put_header(efi_start, b"PCIR", 0x10DE, device, efi_size // 512, 0x03, True)
+    blob[data_start:data_start + 2] = b"VN"
+    put_header(data_start, b"NPDS", 0x10DE, 0x1D80, data_size // 512, 0xE0, False)
+
+    # Clock programming table: 5 entries, entry 3 (1597 MHz) names root 12
+    clk = data_start + 0x600
+    blob[clk:clk + 8] = bytes((clock_version, 8, 13, 5, 3, 4, 2, 1))
+    clk_rows = ((0x01, 1080, (0x18, 0xFF)), (0x22, 1597, (0xFF, 0xFF)),
+                (0x12, 540, (0xFF, 0xFF)), (0xA0, 1597, (12, 0x28)),
+                (0x22, 1597, (0xFF, 0xFF)))
+    for i, (flags, mhz, sub2) in enumerate(clk_rows):
+        e = clk + 8 + i * 27
+        blob[e] = flags
+        struct.pack_into("<H", blob, e + 1, mhz)
+        blob[e + 25], blob[e + 26] = sub2
+
+    # VFE table at data+0x1200: root 12 (var 9), 56 slots, first free slot 47
+    vfe = data_start + 0x1200
+    count = 56
+    blob[vfe:vfe + 6] = bytes((vfe_version, 0x07, 0x19, 0x0F, 0x18, count))
+    base = vfe + 7 + 25 * 15
+    for i in range(47):
+        e = base + i * 24
+        blob[e] = 1
+        blob[e + 2] = 0xFF
+    root = base + 12 * 24
+    blob[root:root + 24] = bytes(24)
+    blob[root] = 3
+    blob[root + 1] = 9
+    blob[root + 2] = 0xFF
+    blob[root + 3:root + 11] = bytes.fromhex("ffff7fffffff7f7f")
+    blob[root + 15] = 13
+    blob[root + 16] = 14
+    blob[root + 23] = 1
+    free_slot = bytes((0, 0xFF, 0xFF)) + bytes(21)
+    for i in range(47, count):
+        blob[base + i * 24:base + i * 24 + 24] = free_slot
+
+    blob[trailer_start:trailer_start + 2] = b"VN"
+    put_header(trailer_start, b"NPDS", 0x10DE, 0x0000, trailer_size // 512, 0x70, True)
+
+    for start, size in ((legacy_start, legacy_size), (efi_start, efi_size), (data_start, data_size)):
+        blob[start + size - 1] = 0
+        blob[start + size - 1] = (-(sum(blob[start:start + size - 1]) & 0xFF)) & 0xFF
+    blob[trailer_start + trailer_size - 1] = 0x11
+    if sum(blob[trailer_start:trailer_start + trailer_size]) & 0xFF == 0:
+        blob[trailer_start + trailer_size - 1] ^= 1
+    return blob
+
+
 class BuildVfePayloadTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -329,6 +427,111 @@ class BuildVfePayloadTests(unittest.TestCase):
             self.assertEqual(r.returncode, 2)
             self.assertIn("not found", r.stderr)
 
+    def test_synthetic_v100s_generic_layout_and_model_hints(self):
+        mod = self.mod
+        blob = make_synthetic_v100s_rom()
+        original = bytes(blob)
+        info = mod.inspect_dump(blob, "88.00.98.00.01")
+        self.assertTrue(info["ok"], info.get("error"))
+        self.assertTrue(info["layout_ok"])
+        self.assertEqual(info["model"], "V100S")
+        self.assertEqual(info["model_hints"]["id_model"], "V100S")
+        self.assertEqual(info["model_hints"]["string_model"], "V100S")
+        self.assertFalse(info["model_hints"]["conflict"])
+        self.assertEqual(info["product_string"], "Tesla V100S-PCIE-32GB")
+        self.assertIn("GV100 PG500 SKU 450", info["board_string"])
+        self.assertEqual(info["vbios"], "88.00.98.00.01")
+        self.assertEqual(info["device"], 0x1DF6)
+        self.assertEqual(info["root"], 12)
+        self.assertEqual(info["slot"], 47)
+        self.assertEqual(info["clock_entry"], 3)
+        self.assertEqual(info["clock_mhz"], 1597)
+        self.assertIn("Tesla V100S", mod.describe_model_hint(info["model_hints"]))
+
+        payload, pinfo = mod.build_payload(blob, 100, "88.00.98.00.01")
+        self.assertEqual(bytes(blob), original, "input buffer must not be mutated")
+        self.assertEqual(pinfo["model"], "V100S")
+        self.assertEqual(pinfo["dump_vbios"], "88.00.98.00.01")
+        self.assertEqual(pinfo["root"], 12)
+        self.assertEqual(pinfo["slot"], 47)
+        self.assertEqual(pinfo["var"], 9)
+        self.assertEqual(pinfo["size"], len(blob) - 0xA00)
+        self.assertEqual(len(payload), len(blob) - 0xA00)
+        self.assertEqual(payload[pinfo["link_off"] - 0xA00], 47)
+        slot = pinfo["slot_off"] - 0xA00
+        self.assertEqual(payload[slot:slot + 24], mod.vfe_constant_mhz(24, 9, 100.0))
+        for start, size in ((0, 0x800), (0x800, 0x600), (0xE00, 0x3000)):
+            self.assertEqual(sum(payload[start:start + size]) & 0xFF, 0)
+        self.assertEqual(payload[-0x400:], original[-0x400:])
+        # different offsets also work on the V100S-shaped layout
+        for off in (20, 137, 500):
+            p2, i2 = mod.build_payload(blob, off, "88.00.98.00.01")
+            self.assertEqual(i2["offset"], off)
+            self.assertEqual(p2[i2["slot_off"] - 0xA00:i2["slot_off"] - 0xA00 + 24],
+                             mod.vfe_constant_mhz(24, 9, float(off)))
+
+    def test_v100s_check_dump_and_cli(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dump = root / "v100s_dump.rom"
+            dump.write_bytes(make_synthetic_v100s_rom())
+            r = subprocess.run([sys.executable, str(GENERATOR), "--check-dump", str(dump),
+                                "--vbios", "88.00.98.00.01"], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            out = r.stdout
+            self.assertIn("model: Tesla V100S", out)
+            self.assertIn("V100S note:", out)
+            self.assertIn("UNTESTED", out)
+            self.assertIn("layout: SUPPORTED Tesla V100S VFE layout", out)
+            self.assertIn("PASS:", out)
+            self.assertIn("device=0x1df6", out)
+            out_bin = root / "out.bin"
+            r = subprocess.run([sys.executable, str(GENERATOR), "--dump", str(dump),
+                                "--vbios", "88.00.98.00.01", "--offset", "100",
+                                "--output", str(out_bin)], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("model: Tesla V100S", r.stdout)
+            self.assertIn("UNTESTED", r.stdout)
+            self.assertTrue(out_bin.is_file())
+            self.assertEqual(out_bin.read_bytes(), self.mod.build_payload(dump.read_bytes(), 100,
+                                                                           "88.00.98.00.01")[0])
+
+    def test_v100s_unsupported_and_conflicting_layouts_fail_closed(self):
+        mod = self.mod
+        # unknown VFE version -> fail closed
+        blob = make_synthetic_v100s_rom(vfe_version=0x31)
+        with self.assertRaises(mod.PayloadError) as cm:
+            mod.build_payload(blob, 100, "88.00.98.00.01")
+        self.assertIn("VFE table layout", str(cm.exception))
+        info = mod.inspect_dump(blob, "88.00.98.00.01")
+        self.assertFalse(info["ok"])
+        self.assertFalse(info["layout_ok"])
+        self.assertEqual(info["model"], "V100S")
+        # unknown clock-programming table version -> fail closed
+        blob = make_synthetic_v100s_rom(clock_version=0x11)
+        with self.assertRaises(mod.PayloadError) as cm:
+            mod.build_payload(blob, 100, "88.00.98.00.01")
+        self.assertIn("clock programming table layout", str(cm.exception))
+        # conflicting hints: V100 PCI device ID with V100S board string
+        blob = make_synthetic_v100s_rom(device=0x1DB4)
+        with self.assertRaises(mod.PayloadError) as cm:
+            mod.build_payload(blob, 100, "88.00.98.00.01")
+        self.assertIn("conflicting model hints", str(cm.exception))
+        info = mod.inspect_dump(blob, "88.00.98.00.01")
+        self.assertFalse(info["ok"])
+        self.assertTrue(info["model_hints"]["conflict"])
+        # CLI check-dump reports FAIL/UNSUPPORTED and exits 2, writes nothing
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "bad.rom"
+            p.write_bytes(make_synthetic_v100s_rom(vfe_version=0x31))
+            r = subprocess.run([sys.executable, str(GENERATOR), "--check-dump", str(p)],
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode, 2)
+            self.assertIn("FAIL:", r.stdout)
+            self.assertIn("layout: UNSUPPORTED", r.stdout)
+            self.assertIn("model: Tesla V100S", r.stdout)
+            self.assertEqual([x.name for x in Path(td).iterdir()], ["bad.rom"])
+
     def test_check_dump_synthetic(self):
         mod = self.mod
         blob = make_synthetic_rom()
@@ -371,6 +574,7 @@ class BuildVfePayloadTests(unittest.TestCase):
             out = r.stdout
             self.assertIn("PASS:", out)
             self.assertIn("vBIOS version: 88.00.4F.00.04", out)
+            self.assertIn("model: Tesla V100", out)
             self.assertIn("PCI IDs: vendor=0x10de device=0x1db4", out)
             self.assertIn("NPDS chip=0x1d80", out)
             self.assertIn("size: %d bytes" % len(blob), out)
@@ -420,11 +624,15 @@ class BuildVfePayloadTests(unittest.TestCase):
         self.assertIn("PASS:", r.stdout)
         self.assertIn("vBIOS version: 88.00.8D.00.08", r.stdout)
         self.assertIn("device=0x1db4", r.stdout)
+        self.assertIn("model: Tesla V100", r.stdout)
+        self.assertIn("Tesla V100-PCIE-16GB", r.stdout)
+        self.assertIn("GV100 PG500", r.stdout)
         r = subprocess.run([sys.executable, str(GENERATOR), "--check-dump", str(g1),
                             "--vbios", "88.00.4F.00.04"], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("PASS:", r.stdout)
         self.assertIn("vBIOS version: 88.00.4F.00.04", r.stdout)
+        self.assertIn("model: Tesla V100", r.stdout)
         r = subprocess.run([sys.executable, str(GENERATOR), "--check-dump", str(g1),
                             "--vbios", "88.00.8D.00.08"], capture_output=True, text=True)
         self.assertEqual(r.returncode, 2)

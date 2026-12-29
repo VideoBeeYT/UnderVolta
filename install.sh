@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # UnderVolta one-command installer (try-before-boot by default).
 #   sudo ./install.sh
-# Auto-detects 1-4 Tesla V100 GPUs + exact vBIOS versions, verifies a per-GPU
+# Auto-detects 1-4 Tesla V100 / Tesla V100S GPUs + exact vBIOS versions, verifies a per-GPU
 # payload source (generated locally from YOUR vBIOS dump, or an explicit
 # payload; no firmware binaries are shipped), installs files, builds the
 # stress/verify binary (needs nvcc), starts the guard/deadman transiently,
@@ -61,13 +61,24 @@ Default TRY-BEFORE-BOOT flow (current boot only):
      enabled at boot), verify + hard-stress test
   5. reboot restores stock; boot persistence stays OFF until you persist.
 
+Supported GPUs: NVIDIA Tesla V100 (all form factors, GV100 sm_70) and Tesla
+V100S (PCIe 32GB, GV100 sm_70). V100S is UNTESTED on the UnderVolta reference
+rig: it has different vBIOS versions (no manifest hashes), so you must dump
+your own V100S vBIOS and generate payloads from it. V100S defaults: 250 W stock
+cap, SM clock lock skipped (never forced to 1380 MHz; stock boost ~1597 MHz),
+HBM clocks never changed (V100 877 MHz / V100S 1107 MHz stay stock). V100
+keeps 200 W cap + 1380,1380 SM lock. Mixed V100 + V100S rigs are supported
+per card.
+
 The default floor is ONE UNIFORM +100 for every GPU (GPU0=GPU1=GPU2=GPU3=100):
-GPU numbering says nothing about silicon. Matching a vBIOS does NOT mean an
-offset is safe for your card; start at the +100 floor, verify + stress + soak,
-or let --calibrate search safely per GPU (quick probes, power-plateau/fault
-stop, backoff margin, final soak). Explicit overrides are allowed (--offset N
-for all GPUs, or --gpu0-offset/--gpu1-offset; the reference rig's high values
-+200/+300 must be requested explicitly after understanding the risk).
+GPU numbering says nothing about silicon. Runtime offsets are per-GPU after
+calibration or explicit overrides (e.g. reference rig: GPU0 +200 / GPU1 +100).
+Matching a vBIOS does NOT mean an offset is safe for your card; start at the
++100 floor, verify + stress + soak, or let --calibrate search safely per GPU
+(quick probes, power-plateau/fault stop, backoff margin, final soak). Explicit
+overrides are allowed (--offset N for all GPUs, or --gpu0-offset/--gpu1-offset;
+the reference rig's high values must be requested explicitly after
+understanding the risk).
 
 Options:
   --offset N           explicit uniform VFE offset for ALL GPUs (overrides default 100)
@@ -304,12 +315,24 @@ if ! python3 - "$REPO_DIR" "$GPU0_OFFSET" "$GPU1_OFFSET" \
 import hashlib
 import importlib.machinery
 import importlib.util
+import re
 import shlex
 import subprocess
 import sys
 from pathlib import Path
 
 sys.dont_write_bytecode = True
+
+
+def gpu_model(name):
+    """Return 'V100S', 'V100', or None (unsupported). V100S is checked first."""
+    n = str(name or "").upper()
+    if re.search(r"(?<![0-9A-Z])V100S(?![0-9A-Z])", n):
+        return "V100S"
+    if re.search(r"(?<![0-9A-Z])V100(?![0-9A-Z])", n):
+        return "V100"
+    return None
+
 repo = Path(sys.argv[1])
 gpu0_off = int(sys.argv[2])
 gpu1_off = int(sys.argv[3])
@@ -331,6 +354,8 @@ def sha256_file(path):
     return h.hexdigest()
 
 resolved = dict(pays)
+has_v100s = False
+model_by_idx = {}
 try:
     gpus = mod.collect_gpus()
     if not gpus:
@@ -345,8 +370,14 @@ try:
     if idxs != list(range(len(ordered))):
         raise mod.UndervoltError("GPU indices are not contiguous from 0: %s" % ", ".join(str(i) for i in idxs))
     for g in ordered:
-        if "V100" not in str(g.get("name", "")):
-            raise mod.UndervoltError("GPU%s is %r, not a Tesla V100" % (g.get("index"), g.get("name")))
+        model = gpu_model(g.get("name"))
+        if model is None:
+            raise mod.UndervoltError(
+                "GPU%s is %r, not a supported GPU; supported: NVIDIA Tesla V100 / Tesla V100S (sm_70)"
+                % (g.get("index"), g.get("name")))
+        model_by_idx[int(g["index"])] = model
+        if model == "V100S":
+            has_v100s = True
     by_idx = {int(g["index"]): g for g in ordered}
     gen = repo / "tools" / "build_vfe_payload.py"
     given_dump = dict(dumps_arg)
@@ -435,8 +466,8 @@ try:
             print("preflight: generated GPU%d payload matches manifest reference %s" % (idx, fname))
         else:
             print("preflight: generated GPU%d payload from your dump (no manifest reference for this offset)" % idx)
-        print("  GPU%d vBIOS=%s offset=+%d dump=%s bytes=%d sha256=%s"
-              % (idx, vbios, offset, dp, out.stat().st_size, got_sha))
+        print("  GPU%d [%s] vBIOS=%s offset=+%d dump=%s bytes=%d sha256=%s"
+              % (idx, model_by_idx.get(idx, "?"), vbios, offset, dp, out.stat().st_size, got_sha))
     plan = mod.plan_payloads(gpus, manifest, repo / "payloads",
                              gpu0_off, gpu1_off,
                              resolved.get(0, ""), resolved.get(1, ""),
@@ -458,12 +489,13 @@ except OSError as err:
     sys.exit(1)
 print("preflight: all %d GPU(s) matched individually:" % len(plan))
 for p in plan:
-    print("  GPU%d %s vbios=%s offset=+%d <- %s (%s)" % (
-        p["idx"], p["bdf"], p["vbios"], p["offset"], p["src"],
+    print("  GPU%d %s [%s] vbios=%s offset=+%d <- %s (%s)" % (
+        p["idx"], p["bdf"], model_by_idx.get(p["idx"], "?"), p["vbios"], p["offset"], p["src"],
         "explicit payload" if p["explicit"] else "manifest payload"))
 with open(env_file, "w") as fh:
     for i in range(4):
         fh.write("PF_GPU%d_PAYLOAD=%s\n" % (i, shlex.quote(resolved.get(i) or "")))
+    fh.write("PF_HAS_V100S=%d\n" % (1 if has_v100s else 0))
 PY
 then
   die "GPU vBIOS/payload preflight failed; nothing was installed or changed (see above)"
@@ -474,11 +506,16 @@ PF_GPU0_PAYLOAD=${PF_GPU0_PAYLOAD:-}
 PF_GPU1_PAYLOAD=${PF_GPU1_PAYLOAD:-}
 PF_GPU2_PAYLOAD=${PF_GPU2_PAYLOAD:-}
 PF_GPU3_PAYLOAD=${PF_GPU3_PAYLOAD:-}
+PF_HAS_V100S=${PF_HAS_V100S:-0}
+
+if [ "$PF_HAS_V100S" = 1 ]; then
+  echo "NOTE: Tesla V100S detected. V100S support is UNTESTED on the UnderVolta reference rig; V100S has different vBIOS versions and no manifest rows, so you must use your own V100S vBIOS dump/payload. V100S per-model defaults: POWER_CAP_W=250 (stock TDP), SM_CLOCK_LOCK=skip (never forced to 1380 MHz; stock boost ~1597 MHz), HBM clocks never changed (1107 MHz stock). Start at the uniform +100 floor (or --calibrate), then verify + stress + soak; treat +100 as a floor, not a guarantee."
+fi
 
 if [ "$CALIBRATE" = 1 ]; then
   echo "NOTE: smart calibration will search per-GPU offsets starting at the uniform +100 floor; a matching vBIOS does NOT guarantee any offset is safe (silicon variation)."
 else
-  echo "NOTE: requested offsets GPU0=+${GPU0_OFFSET}, GPU1+=+${GPU1_OFFSET} (default floor is ONE UNIFORM +100 for every GPU; GPU numbering says nothing about silicon). A matching vBIOS does NOT mean an offset is safe: verify + stress + soak, or use --calibrate for a smart per-GPU search. High reference values (+200/+300) must be explicit and are not guaranteed."
+  echo "NOTE: requested offsets GPU0=+${GPU0_OFFSET}, GPU1+=+${GPU1_OFFSET} (default floor is ONE UNIFORM +100 for every GPU; GPU numbering says nothing about silicon; runtime offsets are per-GPU after calibration/overrides, e.g. reference rig GPU0 +200 / GPU1 +100). A matching vBIOS does NOT mean an offset is safe: verify + stress + soak, or use --calibrate for a smart per-GPU search. High reference values must be explicit and are not guaranteed."
 fi
 
 # 1) Install payload manifest (metadata/hashes only), config template, scripts and units.

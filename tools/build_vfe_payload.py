@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
-"""Build a RAM-only V100 VFE undervolt payload from the user's OWN vBIOS dump.
+"""Build a RAM-only Tesla V100/V100S VFE undervolt payload from the user's OWN vBIOS dump.
 
-Stdlib only. Input: a full VBIOS dump of a Tesla V100 (nvflash --save,
+Stdlib only. Input: a full VBIOS dump of a Tesla V100 or V100S (nvflash --save,
 nvidia-smi --gpu-rom-dump, or /sys/bus/pci/devices/<BDF>/rom). Output: the
 payload for the Linux driver's per-GPU /proc/driver/nvidia/gpus/<BDF>/registry
 `vbios=` key: the dump with its 0xA00 NVGI prefix stripped (if present) and a
 constant-MHz equation linked from the GPC VF-curve root in the VFE table.
 
 This tool NEVER writes vBIOS flash. It only edits an in-memory copy of the dump
-
 and saves the resulting payload file. Loading it into RAM is done separately by
 UnderVolta's injector (v100-vfe-undervolt.sh).
 
@@ -19,11 +18,12 @@ Mechanism (validated byte-for-byte against the tested GPU0 vBIOS
   2. Parse the legacy image's BIT table and resolve the P (performance) and
      C (clocks) tokens using the same raw-pointer rule as the driver/vix tools
      (pointers >= legacy image size are offset by the EFI image size).
-  3. Read the VFE table at P+0x20, validate the V100 layout prefix
-     "30 07 19 0f 18" (24-byte equations), locate the unique unreferenced
-     compare equation with MHz output (the GPC curve root), and cross-check
-     that exactly one clock-programming entry (C+0x0c, v0x10 table) names it
-     in its secondary sub-entry.
+  3. Read the VFE table at P+0x20, validate the Volta V100/V100S layout
+     (VFE version 0x30, 25-byte variables, 24-byte equations; header size and
+     variable count read structurally), locate the unique unreferenced compare
+     equation with MHz output (the GPC curve root), and cross-check that
+     exactly one clock-programming entry (C+0x0c, v0x10 table) names it in its
+     secondary sub-entry.
   4. Require the input dump to be stock for that field (root next link empty),
      write a constant-MHz equation (type 1 on the root variable, min=max=offset,
      zero slopes) into the first clean free slot, and point the root's next
@@ -34,20 +34,33 @@ Mechanism (validated byte-for-byte against the tested GPU0 vBIOS
   6. Strip the prefix (0xA00 for a full dump, or 0 for an already stripped
      image) and save the payload; exit 0 only if every validation passed.
 
+`--check-dump FILE [--vbios VER]` inspects a dump read-only (no payload written)
+and prints size, SHA-256, vBIOS version, PCI IDs, V100 vs V100S model hints
+(PCI device ID 0x1DF6 / board+product strings), layout support and PASS/FAIL.
+
+Tesla V100S (PCI device ID 0x1DF6, GV100 sm_70) uses the same VFE undervolt
+mechanism, but NO real V100S dump has been validated against this tool and no
+V100S reference payload hashes exist. V100S dumps are accepted only if they
+pass every structural check; generated V100S payloads are UNTESTED and must be
+validated with verify + stress/calibrate. HBM memory clocks are never touched.
+
 Fail-closed limitations (deliberately rejected with a clear error):
-  - Unknown legacy device IDs outside the Tesla V100 family (0x1DB1..0x1DB8).
+  - Unknown legacy device IDs outside the Tesla V100/V100S family
+    (0x1DB1..0x1DB8, 0x1DF5, 0x1DF6).
+  - Conflicting model hints (e.g. V100 PCI ID with a V100S board string).
   - Dumps with more than one legacy PCI image (multi-chain / ambiguous dumps),
-    non-contiguous or missing EFI/data images, non-V100 NPDS identity, or
+    non-contiguous or missing EFI/data images, non-V100/V100S NPDS identity, or
     unexpected extra images.
   - Non-0/0xA00 prefixes, or a 0xA00 prefix without the NVGI header signature.
-  - VFE tables not matching the validated V100 layout prefix/dimensions.
+  - VFE tables not matching the validated Volta V100/V100S layout, or clock
+    programming tables that are not version 0x10 with a clean GPC entry.
   - Ambiguous GPC roots (zero or multiple unreferenced MHz compare nodes), or
     a root not named by exactly one clock-programming entry.
   - Dumps already carrying a non-zero GPC curve offset (not stock for this
     field), missing/ambiguous "Version XX.XX.XX.XX.XX" string, bad primary
     image checksums, or --vbios not matching the dump's own version string.
-Only the two reference vBIOS versions above have been proven byte-exact; other
-V100 dumps are accepted only if they pass every structural check above.
+Only the two reference V100 vBIOS versions above have been proven byte-exact;
+other V100/V100S dumps are accepted only if they pass every structural check.
 """
 import argparse
 import hashlib
@@ -58,11 +71,18 @@ import sys
 from pathlib import Path
 
 VFE_PREFIX = bytes.fromhex("30 07 19 0f 18")
-V100_DEVICE_IDS = (0x1DB1, 0x1DB3, 0x1DB4, 0x1DB5, 0x1DB6, 0x1DB7, 0x1DB8)
+V100S_DEVICE_IDS = (0x1DF6,)
+# Tesla V100 family (incl. 0x1DF5 SXM2 variant and 0x1DF6 Tesla V100S PCIe 32GB).
+V100_DEVICE_IDS = (0x1DB1, 0x1DB2, 0x1DB3, 0x1DB4, 0x1DB5, 0x1DB6, 0x1DB7, 0x1DB8,
+                   0x1DF5, 0x1DF6)
 GPC_CURVE_OFFSET_LIMIT = 500
 PRIMARY_TYPES = (0x00, 0x03, 0xE0)
 TRAILER_TYPE = 0x70
 VERSION_RE = re.compile(rb"Version ([0-9A-Fa-f]{2}(?:\.[0-9A-Fa-f]{2}){4})")
+PRODUCT_RE = re.compile(rb"Tesla V100S?[A-Za-z0-9_.-]{0,40}")
+BOARD_RE = re.compile(rb"GV100 [A-Za-z0-9 ._-]{1,60}")
+V100S_STRING_RE = re.compile(rb"V100S")
+V100_STRING_RE = re.compile(rb"Tesla V100(?:-| |$|[^A-Za-z0-9])")
 
 
 class PayloadError(Exception):
@@ -129,7 +149,7 @@ def find_primary_chain(blob, images):
         raise PayloadError("dump has a 0xA00 prefix but no NVGI header signature; unsupported layout")
     if legacy["device"] not in V100_DEVICE_IDS:
         raise PayloadError(
-            "legacy PCI device ID 0x%04x is not a supported Tesla V100 ID (%s); refusing"
+            "legacy PCI device ID 0x%04x is not a supported Tesla V100/V100S ID (%s); refusing"
             % (legacy["device"], ", ".join("0x%04x" % x for x in V100_DEVICE_IDS)))
     if legacy["device"] & 0xFF80 != 0x1D80:
         raise PayloadError("unsupported GV100-family device ID 0x%04x" % legacy["device"])
@@ -271,6 +291,71 @@ def read_dump_vbios(blob, legacy):
     return versions[0]
 
 
+def device_model_hint(device):
+    if device in V100S_DEVICE_IDS:
+        return "V100S"
+    if device in V100_DEVICE_IDS:
+        return "V100"
+    return None
+
+
+def extract_board_strings(blob):
+    """Best-effort product/board strings from a VBIOS dump (for model hints only)."""
+    product = None
+    board = None
+    m = PRODUCT_RE.search(blob)
+    if m:
+        product = m.group(0).decode("ascii", "replace").strip()
+    m = BOARD_RE.search(blob)
+    if m:
+        board = m.group(0).decode("ascii", "replace").strip()
+    return product, board
+
+
+def detect_model_hints(blob, device=None):
+    """Identify Tesla V100 vs V100S hints from PCI device ID and board/product strings.
+
+    Returns dict(id_model, string_model, model, conflict, product_string, board_string).
+    Model hints are informational for --check-dump; payload generation uses the
+    structural VFE/clock-table validation and fails closed on conflicting hints.
+    """
+    id_model = device_model_hint(device)
+    product, board = extract_board_strings(blob)
+    string_model = None
+    if V100S_STRING_RE.search(blob) or (product and "V100S" in product.upper()):
+        string_model = "V100S"
+    elif V100_STRING_RE.search(blob) or (product and product.upper().startswith("TESLA V100")):
+        string_model = "V100"
+    model = id_model or string_model
+    conflict = bool(id_model and string_model and id_model != string_model)
+    return {
+        "id_model": id_model, "string_model": string_model, "model": model,
+        "conflict": conflict, "product_string": product, "board_string": board,
+    }
+
+
+def describe_model_hint(hints):
+    """Human-readable model hint line for --check-dump / messages."""
+    parts = []
+    if hints.get("id_model"):
+        parts.append("PCI device ID indicates %s" % hints["id_model"])
+    if hints.get("product_string"):
+        parts.append("board product string '%s'" % hints["product_string"])
+    elif hints.get("board_string"):
+        parts.append("board descriptor '%s'" % hints["board_string"])
+    if hints.get("conflict"):
+        return "CONFLICT (%s: %s vs %s)" % (
+            "; ".join(parts), hints.get("id_model"), hints.get("string_model"))
+    if hints.get("model"):
+        extra = ""
+        if hints.get("board_string") and hints.get("product_string"):
+            extra = "; descriptor '%s'" % hints["board_string"]
+        return "Tesla %s (%s%s)" % (hints["model"], "; ".join(parts) if parts else "hint", extra)
+    if parts:
+        return "unknown/unsupported model (%s)" % "; ".join(parts)
+    return "unknown (no V100/V100S PCI ID or board string hint found)"
+
+
 def analyze_dump(blob, requested_vbios=None):
     """Locate all editable structures and validate the dump; return a layout dict."""
     images = scan_images(blob)
@@ -283,13 +368,28 @@ def analyze_dump(blob, requested_vbios=None):
             raise PayloadError("dump vBIOS %s does not match --vbios %s; refusing to build a payload "
                                "for the wrong firmware" % (dump_vbios, requested_vbios))
 
+    hints = detect_model_hints(blob, legacy["device"])
+    if hints["conflict"]:
+        raise PayloadError(
+            "conflicting model hints: PCI device ID 0x%04x indicates %s but board/product string "
+            "indicates %s (%s); refusing to guess the model/firmware"
+            % (legacy["device"], hints["id_model"], hints["string_model"],
+               hints.get("product_string") or hints.get("board_string") or "V100S/V100 string"))
+
     tokens = parse_bit(blob, legacy)
     vfe = read_table_pointer(blob, legacy, efi, tokens, "P", 0x20, "VFE table")
-    if vfe + 6 > len(blob) or blob[vfe:vfe + 5] != VFE_PREFIX:
-        raise PayloadError("unsupported VFE table layout at 0x%x (expected V100 prefix %s); refusing"
-                           % (vfe, VFE_PREFIX.hex(" ")))
+    # V100/V100S (Volta GV100) use VFE version 0x30, 25-byte variables, 24-byte equations.
+    # Header size / variable count are read from the table and validated structurally so a
+    # V100S firmware with a slightly different header/count is still handled; any other
+    # version/variable/equation layout fails closed.
+    if (vfe + 6 > len(blob) or blob[vfe] != 0x30 or blob[vfe + 2] != 0x19
+            or blob[vfe + 4] != 0x18):
+        raise PayloadError(
+            "unsupported VFE table layout at 0x%x (expected Volta/V100-class version 0x30, "
+            "25-byte variables, 24-byte equations; header %s); refusing"
+            % (vfe, blob[vfe:vfe + 6].hex(" ") if vfe + 6 <= len(blob) else "truncated"))
     hs, var_size, var_count, esize, count = blob[vfe + 1:vfe + 6]
-    if (hs, var_size, var_count, esize) != (7, 25, 15, 24):
+    if not (4 <= hs <= 32 and var_size == 25 and 1 <= var_count <= 64 and esize == 24):
         raise PayloadError("unsupported VFE dimensions header=%d vars=%dx%d entry=%d"
                            % (hs, var_size, var_count, esize))
     if not (16 <= count <= 250):
@@ -366,6 +466,7 @@ def analyze_dump(blob, requested_vbios=None):
     return {
         "images": images, "primary": primary, "trailer": trailer, "prefix": prefix,
         "legacy": legacy, "efi": efi, "data": data, "tokens": tokens, "dump_vbios": dump_vbios,
+        "model_hints": hints,
         "vfe": vfe, "base": base, "esize": esize, "count": count, "root": root,
         "root_off": root_off, "var": var, "link_off": link_off, "slot": slot, "slot_off": slot_off,
         "clock_table": clk, "gpc_clock_entry": gpc_entry,
@@ -421,6 +522,7 @@ def build_payload(blob, offset, requested_vbios=None):
         raise PayloadError("internal error: payload slice is invalid")
     info = {
         "dump_vbios": layout["dump_vbios"], "offset": offset, "prefix": prefix,
+        "model_hints": layout["model_hints"], "model": layout["model_hints"].get("model"),
         "vfe": layout["vfe"], "base": layout["base"], "esize": esize, "count": layout["count"],
         "root": layout["root"], "root_off": layout["root_off"], "var": layout["var"],
         "slot": slot, "slot_off": slot_off, "link_off": link_off,
@@ -474,13 +576,15 @@ def inspect_dump(blob, requested_vbios=None):
         "vbios": None,
         "requested_vbios": (str(requested_vbios).strip().upper() if requested_vbios is not None else None),
         "vendor": None, "device": None, "npds_device": None, "trailers": None,
+        "model": None, "model_hints": None, "product_string": None, "board_string": None,
         "layout_ok": False, "layout_error": None,
         "vfe": None, "base": None, "count": None, "esize": None,
         "root": None, "root_off": None, "slot": None, "slot_off": None,
         "clock_entry": None, "clock_mhz": None,
         "vbios_match": None, "error": None, "ok": False,
     }
-    # Best-effort PCI/version detection even if the full layout is unsupported.
+    # Best-effort PCI/version/model detection even if the full layout is unsupported.
+    device = None
     try:
         images = scan_images(blob)
         legacies = [im for im in images
@@ -489,6 +593,7 @@ def inspect_dump(blob, requested_vbios=None):
             leg = legacies[0]
             info["vendor"] = leg["vendor"]
             info["device"] = leg["device"]
+            device = leg["device"]
             for im in images:
                 if im["kind"] == "npds" and im["type"] == 0xE0 and im["vendor"] == 0x10DE:
                     info["npds_device"] = im["device"]
@@ -505,6 +610,11 @@ def inspect_dump(blob, requested_vbios=None):
         versions = sorted(set(h.decode("ascii").upper() for h in hits))
         if len(versions) == 1:
             info["vbios"] = versions[0]
+    hints = detect_model_hints(blob, device)
+    info["model_hints"] = hints
+    info["model"] = hints.get("model")
+    info["product_string"] = hints.get("product_string")
+    info["board_string"] = hints.get("board_string")
     try:
         layout = analyze_dump(blob, None)
     except PayloadError as err:
@@ -517,6 +627,10 @@ def inspect_dump(blob, requested_vbios=None):
     info["device"] = layout["legacy"]["device"]
     info["npds_device"] = layout["data"][0]["device"]
     info["trailers"] = len(layout["trailer"])
+    info["model_hints"] = layout["model_hints"]
+    info["model"] = layout["model_hints"].get("model")
+    info["product_string"] = layout["model_hints"].get("product_string")
+    info["board_string"] = layout["model_hints"].get("board_string")
     info["vfe"] = layout["vfe"]
     info["base"] = layout["base"]
     info["count"] = layout["count"]
@@ -552,6 +666,12 @@ def print_check_dump(path, info):
             "; trailer images=%d" % info["trailers"] if info["trailers"] is not None else ""))
     else:
         print("  PCI IDs: unavailable (no unique NVIDIA legacy PCI image found)")
+    if info.get("model_hints") is not None:
+        print("  model: %s" % describe_model_hint(info["model_hints"]))
+    if info.get("model") == "V100S":
+        print("  V100S note: same Volta GV100 VFE mechanism, but V100S is UNTESTED on the UnderVolta")
+        print("             reference rig (no V100S reference payload hashes exist). Use your own dump;")
+        print("             verify + stress/calibrate before trusting any generated payload.")
     if info["layout_ok"]:
         print("  VFE table: offset=0x%x base=0x%x entries=%d slot_size=%d"
               % (info["vfe"], info["base"], info["count"], info["esize"]))
@@ -559,8 +679,9 @@ def print_check_dump(path, info):
               % (info["root"], info["root_off"], info["slot"], info["slot_off"]))
         print("  GPC clock entry: %d (%d MHz) names root %d"
               % (info["clock_entry"], info["clock_mhz"], info["root"]))
-        print("  layout: SUPPORTED Tesla V100 VFE layout (offsets 1..%d can be generated from this dump)"
-              % GPC_CURVE_OFFSET_LIMIT)
+        model_name = info.get("model") or "V100/V100S"
+        print("  layout: SUPPORTED Tesla %s VFE layout (offsets 1..%d can be generated from this dump)"
+              % (model_name, GPC_CURVE_OFFSET_LIMIT))
     else:
         print("  layout: UNSUPPORTED: %s" % info["layout_error"])
     if info["ok"]:
@@ -633,6 +754,10 @@ def main(argv=None):
 
     gc = info["gpc_clock_entry"]
     print("build_vfe_payload: dump %s (%d bytes) vBIOS %s" % (dump, len(blob), info["dump_vbios"]))
+    print("  model: %s" % describe_model_hint(info["model_hints"]))
+    if info.get("model") == "V100S":
+        print("  note: Tesla V100S is supported structurally but UNTESTED on the UnderVolta reference rig;")
+        print("        validate with verify + stress/calibrate before trusting this payload.")
     print("  VFE table: offset=0x%x base=0x%x entries=%d slot_size=%d" % (info["vfe"], info["base"], info["count"], info["esize"]))
     print("  GPC curve: root equation %d at 0x%x (var %d), first free slot %d at 0x%x"
           % (info["root"], info["root_off"], info["var"], info["slot"], info["slot_off"]))

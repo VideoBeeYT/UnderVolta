@@ -766,6 +766,118 @@ class BeeUndervoltTests(unittest.TestCase):
         states = {0: {"last_good": 100, "chosen": 120}}
         self.assertEqual(mod.rollback_targets(states), {0: 100})
 
+    def test_gpu_model_and_collect_gpus_models(self):
+        mod = self.mod
+        self.assertEqual(mod.gpu_model("Tesla V100S-PCIE-32GB"), "V100S")
+        self.assertEqual(mod.gpu_model("Tesla V100S"), "V100S")
+        self.assertEqual(mod.gpu_model("TESLA V100S-PCIE-32GB"), "V100S")
+        self.assertEqual(mod.gpu_model("Tesla V100-PCIE-16GB"), "V100")
+        self.assertEqual(mod.gpu_model("Tesla V100-SXM2-32GB"), "V100")
+        self.assertIsNone(mod.gpu_model("Tesla T4"))
+        self.assertIsNone(mod.gpu_model(""))
+        old_run = mod.run
+        try:
+            lines = "\n".join([
+                "0,00000000:02:00.0,88.00.8D.00.08,Tesla V100-PCIE-16GB,GPU-aaa,200,50,40,45,1380,877,Enabled",
+                "1,00000000:03:00.0,88.00.98.00.01,Tesla V100S-PCIE-32GB,GPU-bbb,250,55,41,46,1597,1107,Enabled",
+            ])
+            mod.run = lambda cmd, timeout=20, check=False: _ns(0, lines, "")
+            gpus = mod.collect_gpus()
+        finally:
+            mod.run = old_run
+        self.assertEqual([g["model"] for g in gpus], ["V100", "V100S"])
+        self.assertEqual([g["pci.bus_id"] for g in gpus], ["0000:02:00.0", "0000:03:00.0"])
+        self.assertEqual(gpus[1]["vbios_version"], "88.00.98.00.01")
+
+    def test_plan_payloads_accepts_v100s_and_mixed(self):
+        mod = self.mod
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pay = root / "user_payload.bin"
+            pay.write_bytes(b"USERPAYLOAD")
+            gpus = [
+                {"index": "0", "name": "Tesla V100-PCIE-16GB", "vbios_version": "88.00.8D.00.08",
+                 "pci.bus_id": "00000000:02:00.0"},
+                {"index": "1", "name": "Tesla V100S-PCIE-32GB", "vbios_version": "88.00.98.00.01",
+                 "pci.bus_id": "00000000:03:00.0"},
+                {"index": "2", "name": "Tesla V100S-PCIE-32GB", "vbios_version": "88.00.98.00.01",
+                 "pci.bus_id": "00000000:04:00.0"},
+            ]
+            plan = mod.plan_payloads(gpus, {}, root, 100, 100,
+                                     gpu0_payload=str(pay), gpu1_payload=str(pay),
+                                     gpu2_payload=str(pay))
+            self.assertEqual([p["model"] for p in plan], ["V100", "V100S", "V100S"])
+            self.assertEqual([p["offset"] for p in plan], [100, 100, 100])
+            self.assertEqual([p["dest_name"] for p in plan],
+                             ["gpu0_user_payload.bin", "gpu1_user_payload.bin", "gpu2_user_payload.bin"])
+            # non-V100/V100S still rejected with a clear message
+            bad = [{"index": "0", "name": "Tesla T4", "vbios_version": "90.00.00.00.00",
+                    "pci.bus_id": "00000000:02:00.0"}]
+            with self.assertRaises(mod.UndervoltError) as cm:
+                mod.plan_payloads(bad, {}, root, 100, 100, gpu0_payload=str(pay))
+            self.assertIn("not a Tesla V100 or V100S", str(cm.exception))
+
+    def test_model_defaults_and_notes(self):
+        mod = self.mod
+        template = mod.parse_conf_template("""
+GPU0_BDF=0000:02:00.0
+GPU1_BDF=0000:03:00.0
+POWER_CAP_W=200
+SM_CLOCK_LOCK=1380,1380
+GPU_NAME_MATCH=V100
+""")
+        # all V100: unchanged defaults plus model metadata
+        v100 = mod.apply_model_defaults(template, {0: "V100", 1: "V100"})
+        self.assertEqual(v100["POWER_CAP_W"], "200")
+        self.assertEqual(v100["SM_CLOCK_LOCK"], "1380,1380")
+        self.assertEqual(v100["GPU0_MODEL"], "V100")
+        self.assertEqual(v100["GPU_MODELS"], "V100")
+        self.assertEqual(mod.autoconfig_model_notes({0: "V100", 1: "V100"}), [])
+        # all V100S: 250 W cap and SM clock lock disabled/auto
+        v100s = mod.apply_model_defaults(template, {0: "V100S", 1: "V100S"})
+        self.assertEqual(v100s["POWER_CAP_W"], "250")
+        self.assertEqual(v100s["SM_CLOCK_LOCK"], "auto")
+        self.assertEqual(v100s["GPU0_MODEL"], "V100S")
+        self.assertEqual(v100s["GPU_MODELS"], "V100S")
+        notes = mod.autoconfig_model_notes({0: "V100S", 1: "V100S"})
+        self.assertEqual(len(notes), 1)
+        for token in ("Tesla V100S", "UNTESTED", "POWER_CAP_W=250", "SM_CLOCK_LOCK=auto", "HBM"):
+            self.assertIn(token, notes[0])
+        # mixed: conservative 200 W cap (V100 unchanged) and no SM lock
+        mixed = mod.apply_model_defaults(template, {0: "V100", 1: "V100S"})
+        self.assertEqual(mixed["POWER_CAP_W"], "200")
+        self.assertEqual(mixed["SM_CLOCK_LOCK"], "auto")
+        self.assertEqual(mixed["GPU0_MODEL"], "V100")
+        self.assertEqual(mixed["GPU1_MODEL"], "V100S")
+        self.assertEqual(mixed["GPU_MODELS"], "V100,V100S")
+        notes = mod.autoconfig_model_notes({0: "V100", 1: "V100S"})
+        self.assertEqual(len(notes), 1)
+        for token in ("mixed", "POWER_CAP_W=200", "SM_CLOCK_LOCK=auto", "UNTESTED", "HBM"):
+            self.assertIn(token, notes[0])
+        # calibrate helper preserves user-edited power settings and adds model keys
+        custom = dict(template)
+        custom["POWER_CAP_W"] = "230"
+        out = mod.ensure_model_keys(custom, [
+            {"index": "0", "name": "Tesla V100S-PCIE-32GB"},
+            {"index": "1", "name": "Tesla V100-PCIE-16GB"},
+        ])
+        self.assertEqual(out["POWER_CAP_W"], "230")
+        self.assertEqual(out["GPU0_MODEL"], "V100S")
+        self.assertEqual(out["GPU1_MODEL"], "V100")
+        self.assertEqual(out["GPU_MODELS"], "V100,V100S")
+        # render_conf orders model keys and strips stale slots
+        lines = dict(v100s)
+        lines["GPU2_MODEL"] = "V100S"
+        text = mod.render_conf(lines, 2, "2026-01-01T00:00:00Z")
+        parsed = mod.parse_conf_template(text)
+        self.assertEqual(parsed["GPU0_MODEL"], "V100S")
+        self.assertEqual(parsed["GPU_MODELS"], "V100S")
+        self.assertNotIn("GPU2_MODEL", parsed)
+        keys = [ln.split("=", 1)[0] for ln in text.splitlines() if "=" in ln]
+        self.assertLess(keys.index("GPU0_BDF"), keys.index("GPU0_MODEL"))
+        self.assertLess(keys.index("GPU0_MODEL"), keys.index("GPU1_BDF"))
+        self.assertLess(keys.index("GPU_COUNT"), keys.index("GPU_MODELS"))
+
     def test_calibrate_cli_dry_run_and_validation(self):
         # dry-run works unprivileged, makes no changes and prints the planned steps
         r = subprocess.run([sys.executable, str(SCRIPT), "calibrate", "--dry-run"],

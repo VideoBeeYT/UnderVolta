@@ -4,10 +4,16 @@ VBIOS	OFFSET	GPU_HINT	FILE	SHA256	BYTES
 # install.sh --gpuN-dump, or bee-undervolt autoconfig --gpuN-dump) or supplied
 # explicitly (--gpuN-payload). Rows below are known-good reference hashes for the
 # listed vBIOS + offset. Default floor is a SINGLE UNIFORM +100 for every GPU
-# (GPU numbering says nothing about silicon). Matching a vBIOS never implies an
-# offset is safe for your silicon: verify + stress + soak, or use `bee-undervolt
-# calibrate` for a smart per-GPU offset search. Other positive offsets (<=500)
-# can be generated from your own dump and are not checked against these rows.
+# (GPU numbering says nothing about silicon); runtime offsets are per-GPU after
+# calibration/overrides (reference rig: GPU0 +200 / GPU1 +100 after +300 soak
+# failed on GPU1 only). Matching a vBIOS never implies an offset is safe for
+# your silicon: verify + stress + soak, or use `bee-undervolt calibrate` for a
+# smart per-GPU offset search. Other positive offsets (<=500) can be generated
+# from your own dump and are not checked against these rows.
+# Supported models: Tesla V100 (all form factors) and Tesla V100S (PCIe 32GB).
+# No V100S vBIOS rows exist here: V100S has different vBIOS versions and is
+# untested on our rig; dump YOUR OWN V100S vBIOS and generate payloads locally
+# (generator accepts any V100/V100S GV100 sm_70 dump that passes --check-dump).
 # Columns: VBIOS  OFFSET  GPU_HINT  expected-file  SHA256  BYTES
 # Uniform default floor +100 first:
 88.00.8D.00.08	100	0	gpu0_vfe_plus100.bin	0e85df69ffbe1a830e09b823bd4c5e367335899e2988e30d95efe18019eab85a	339968

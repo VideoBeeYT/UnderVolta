@@ -361,7 +361,7 @@ def _hex_points(cx, cy, r):
 def make_gpu():
     c = Canvas(1600, 1000, grid=True)
     c.header("Tesla V100, undervolted",
-             "Same 1380 MHz clock. Less power. No flash writes.",
+             "V100 1380 MHz / V100S supported via own vBIOS dump (HBM never changed)",
              [("NO FLASH WRITES", GREEN), ("NO SHIPPED PAYLOADS", BLUE), ("DEFAULT +100", AMBER)],
              title_size=60)
 
@@ -488,18 +488,18 @@ def make_gpu():
     # ---------------- small benefit chips inside card ----------------
     ly = 686
     w1 = c.pill(88, ly, "RAM-only VBIOS override", BLUE, h=34, size=14.5)
-    w2 = c.pill(88 + w1 + 14, ly, "HBM stays stock 877 MHz", GREEN, h=34, size=14.5)
+    w2 = c.pill(88 + w1 + 14, ly, "HBM stays stock", GREEN, h=34, size=14.5)
     c.pill(88 + w1 + w2 + 28, ly, "ECC + guard", AMBER, h=34, size=14.5)
     c.text(cx0 + 28, cy0 + 548,
-           "Flash is never written; reboot restores stock. Fans: Fintek F71889A only; V100 cards are passive.",
+           "Flash is never written; reboot restores stock. Fans: Fintek F71889A only; V100/V100S cards are passive.",
            15, "regular", MUTED)
 
     # ---------------- right callout cards ----------------
     right = [
         ("RAM-ONLY VBIOS OVERRIDE", BLUE, icon_chip,
-         "Build a payload from your own vBIOS dump (none is shipped), then load it into the driver's RAM registry (vbios=). Lower voltage at the same 1380 MHz clock."),
-        ("HBM STAYS STOCK 877 MHz", GREEN, icon_db,
-         "Only the VFE table is edited. HBM stays 877 MHz. Default +100; +300 was a short test only: our GPU1 failed a 300 s soak (Xid 172/48)."),
+         "Build a payload from your own vBIOS dump (V100 or V100S; none shipped), then load it into the driver's RAM registry (vbios=). Lower voltage at stock clocks."),
+        ("HBM STAYS STOCK", GREEN, icon_db,
+         "V100 HBM stays 877 MHz; V100S stays ~1107 MHz. Default +100; GPU0 stayed +200, GPU1 failed +300 300 s soak."),
         ("ECC + GUARD", AMBER, icon_shield,
          "Opt-in boot units (persist) watch the cards: 100 ms ECC watcher, 2 s thermal/Xid telemetry, emergency latch + snapshot, independent deadman timer."),
     ]
@@ -557,7 +557,7 @@ def make_install_flow():
         cx += c.text_w(part, 19, kind) + 16
 
     steps = [
-        ("1", "Detect GPUs + vBIOS", "Check root, driver, idle GPUs, Python and nvcc. Read each V100 vBIOS + BDF.", BLUE, icon_chip, "PRE-FLIGHT"),
+        ("1", "Detect GPUs + vBIOS", "Check root, driver, idle GPUs, Python, nvcc. Read each V100/V100S model, vBIOS + BDF.", BLUE, icon_chip, "PRE-FLIGHT"),
         ("2", "Build your payload", "Run build_vfe_payload.py on your own dump (tools/); no firmware shipped.", GREEN, icon_doc, "OWN VBIOS"),
         ("3", "Build tools", "Compile bee_gpu_stress with nvcc -O3 -arch=sm_70.", BLUE, icon_gear, "NVCC"),
         ("4", "Save stock hashes", "Record deterministic TC, FP64 and HBM hashes per GPU UUID.", PURPLE, icon_db, "REFERENCE"),
@@ -602,7 +602,7 @@ def make_install_flow():
     icon_chip(c, 850, iy + 46, 19, AMBER)
     c.text(886, iy + 24, "Before you start", 22, "bold", AMBER)
     c.paragraph(836, iy + 68,
-                "Python3, systemd, NVIDIA driver, CUDA (nvcc), root, idle GPUs. Default +100; run --calibrate (300 s soak default). +300 was short-test only: GPU1 failed a 300 s soak.",
+                "Python3, systemd, NVIDIA driver, CUDA (nvcc), root, idle GPUs. V100/V100S supported (V100S untested, own dump). Default +100; calibrate 300 s soak; rig now GPU0 +200 / GPU1 +100.",
                 668, size=15, kind="regular", fill=TEXT, lh=22)
 
     c.footer()
@@ -625,7 +625,7 @@ def make_guard_flow():
         ("1", "v100-vfe-undervolt.service", BLUE,
          "Inject per-GPU vbios= payloads built from your own vBIOS dump before adapters initialize."),
         ("2", "v100-dual-protection.service", BLUE,
-         "Persistence on, ECC on, 200 W cap, SM lock 1380, fans 85% (Fintek F71889A; PWM 217). Baseline."),
+         "Persistence, ECC; V100 200 W / SM 1380 lock, V100S 250 W / no lock; fans 85% (F71889A). Baseline."),
         ("3", "v100-dual-health.service", GREEN,
          "Guard daemon. Runs the 100 ms ECC watcher and 2 s telemetry loop. Writes heartbeat.json."),
         ("4", "v100-deadman.timer", AMBER,
@@ -749,12 +749,12 @@ def make_stress_matrix():
     x2, y2, w2, h2 = 840, 190, 700, 310
     c.rrect(x2, y2, w2, h2, fill=CARD, outline=BORDER, r=20)
     c.text(x2 + 24, y2 + 18, "2. Safety envelope", 25, "bold", TEXT)
-    c.text(x2 + 24, y2 + 54, "Always enforced; default +100, calibrate, 300 s soak.", 15.5, "regular", MUTED)
+    c.text(x2 + 24, y2 + 54, "Always enforced; V100/V100S; default +100, calibrate, 300 s soak.", 15.5, "regular", MUTED)
     safety = [
         ("ECC ON", GREEN, "corrected & uncorrected watched"),
-        ("200 W CAP", BLUE, "configured power limit"),
-        ("SM 1380 MHz", PURPLE, "clock lock under load"),
-        ("HBM 877 MHz", AMBER, "memory never overclocked"),
+        ("POWER CAP", BLUE, "V100 200 W; V100S 250 W"),
+        ("SM CLOCK POLICY", PURPLE, "V100 lock 1380; V100S auto"),
+        ("HBM STOCK", AMBER, "V100 877; V100S 1107 (never OC)"),
         ("FANS 85% DEFAULT", BLUE, "Fintek F71889A only (PWM 217)"),
         ("GUARD + DEADMAN", GREEN, "100 ms ECC + 2 s telemetry"),
     ]

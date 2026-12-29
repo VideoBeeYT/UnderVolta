@@ -5,6 +5,28 @@
 own card's vBIOS dump** and loaded only into the NVIDIA driver's RAM registry
 (`vbios=`); they are **never** written to the physical SPI flash.
 
+## Supported cards: V100 and V100S
+
+- **Tesla V100 (all form factors)** and **Tesla V100S PCIe 32GB** are supported;
+  both are Volta GV100 (`sm_70`). V100: HBM 877 MHz stock, guard 200 W cap +
+  SM 1380 MHz lock. V100S: 32 GB HBM2e ~1107 MHz (~1134 GB/s) stock, SM boost
+  ~1597 MHz (base 1245), 250 W TDP, passive dual-slot; **never lock V100S to
+  1380 MHz and never change HBM clocks**.
+- **V100S is NOT in our reference manifest and we have NO V100S hardware on our
+  test rig.** V100S has different vBIOS versions; there are no V100S reference
+  hashes or measured V100S power-savings claims. Dump your own V100S vBIOS,
+  check it with `python3 tools/build_vfe_payload.py --check-dump FILE --vbios
+  VER`, and generate payloads locally (`--gpuN-dump`, explicit payloads, or
+  `tools/build_vfe_payload.py`). Unknown/unsupported V100S VFE layouts fail
+  closed. V100S undervolt settings are untested on our rig: uniform +100 floor
+  applies, but use verify + hard stress + calibrate (300 s soak default) and
+  back off on any anomaly before persisting.
+- Mixed V100 + V100S systems are handled per card: each card needs its own
+  vBIOS dump and gets its own payload/offset; the guard applies per-card model
+  policy (V100 200 W / SM 1380 lock; V100S 250 W / SM lock skipped) while
+  thermal/ECC/fan/emergency protections are shared. Reference manifest rows
+  below cover only our two V100 cards.
+
 ## Repository history note (honest disclosure)
 
 Firmware payload binaries were removed from the current history via rewrite.
@@ -17,8 +39,8 @@ repository is recreated). No payload binaries exist in current HEAD.
 - `payloads/manifest.tsv` contains metadata and SHA-256 hashes for our two
   reference test boards' tested payloads only. The binaries are **not**
   included and cannot be reconstructed from the manifest.
-- Each card's PCI BDF and vBIOS version are auto-detected, and each card is
-  handled independently using one of:
+- Each card's PCI BDF, model (V100 vs V100S), and vBIOS version are
+  auto-detected, and each card is handled independently using one of:
   1. a full vBIOS dump passed with `--gpu0-dump FILE` / `--gpu1-dump FILE`;
   2. an auto-detected dump at `/etc/v100/gpu0_vbios_backup.rom` /
      `/etc/v100/gpu1_vbios_backup.rom`; or
@@ -53,12 +75,15 @@ checksums repaired.
   quick probes, plateau/fault stop, 30 safety backoff on every stop, final soak
   default 300 s) to find a safe offset faster, or soak-test (`verify` +
   `stress --hard --seconds 300`) before raising. A 300 s soak at our old +300
-  setting failed on GPU1 after ~94 s (Xid 172/48/13); the +100 floor was clean
-  for 300 s.
+  setting failed on GPU1 after ~94 s (Xid 172/48/13); GPU0 did not fail and
+  stayed at +200. Test rig now runs (and persisted) per-card GPU0 +200 /
+  GPU1 +100; a fresh 300 s soak at that setting passed (0 ECC/Xid/memory errors,
+  hashes identical, max_temp 65.0 C, max_power 210.2 W, min_sm 690 MHz
+  transient under 65 C warm-tier 130 W cap restored after ~120 s).
   The +200/+300 values below were validated only on our two reference cards and
   must be passed explicitly (`--gpu0-offset 200 --gpu1-offset 300`).
 
-## Reference metadata (our test boards only, NOT shipped)
+## Reference metadata (our two V100 test boards only, NOT shipped; no V100S rows)
 
 These SHA-256 values describe payloads that were built for our two test boards
 during original research. They are reference metadata in `payloads/manifest.tsv`;
@@ -76,7 +101,9 @@ no payload file is provided.
 up = lower voltage at the same clock). Reference metadata rules:
 
 - `install.sh` / `bee-undervolt autoconfig` default offset is the uniform
-  **+100** for every GPU, not +200/+300.
+  **+100** for every GPU (V100 and V100S), not +200/+300. Offsets are per card;
+  test-rig note: GPU1 failed a 300 s soak at +300 while GPU0 stayed at +200;
+  the rig now runs GPU0 +200 / GPU1 +100.
 - `manifest.tsv` columns: `VBIOS`, `OFFSET`, `GPU_HINT`, `FILE`, `SHA256`,
   `BYTES`. It holds metadata only; missing `.bin` files are expected.
 - When a locally generated payload's vBIOS+offset matches one of these rows,

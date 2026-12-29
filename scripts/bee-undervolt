@@ -45,12 +45,14 @@ UNITS_START_AFTER_APPLY = [
 ]
 
 CONF_ORDER = [
-    "GPU0_BDF", "GPU0_PAYLOAD", "GPU0_OFFSET", "GPU1_BDF", "GPU1_PAYLOAD", "GPU1_OFFSET",
-    "GPU2_BDF", "GPU2_PAYLOAD", "GPU2_OFFSET", "GPU3_BDF", "GPU3_PAYLOAD", "GPU3_OFFSET",
+    "GPU0_BDF", "GPU0_PAYLOAD", "GPU0_OFFSET", "GPU0_MODEL",
+    "GPU1_BDF", "GPU1_PAYLOAD", "GPU1_OFFSET", "GPU1_MODEL",
+    "GPU2_BDF", "GPU2_PAYLOAD", "GPU2_OFFSET", "GPU2_MODEL",
+    "GPU3_BDF", "GPU3_PAYLOAD", "GPU3_OFFSET", "GPU3_MODEL",
     "POWER_CAP_W", "POWER_SAFE_W", "ECC_ENFORCE", "SM_CLOCK_LOCK",
     "FAN_PATH", "FAN_PWM", "FAN_CHANNELS", "TEMP_WARM_C", "TEMP_HOT_C", "TEMP_CRIT_C",
     "TEMP_SHUTDOWN_C", "MEM_TEMP_SHUTDOWN_C", "TEMP_RECOVER_C", "POLL_SECONDS",
-    "ECC_FAST_MS", "GPU_NAME_MATCH", "GPU_COUNT", "STOP_UNITS", "NVIDIA_SMI",
+    "ECC_FAST_MS", "GPU_NAME_MATCH", "GPU_COUNT", "GPU_MODELS", "STOP_UNITS", "NVIDIA_SMI",
 ]
 CONF_DEFAULTS = {
     "POWER_CAP_W": "200",
@@ -63,6 +65,10 @@ CONF_DEFAULTS = {
 }
 DEFAULT_GPU0_OFFSET = 100
 DEFAULT_GPU1_OFFSET = 100
+SUPPORTED_MODELS = ("V100", "V100S")
+MODEL_POWER_CAP_W = {"V100": 200, "V100S": 250}
+MODEL_SM_CLOCK_LOCK = {"V100": "1380,1380", "V100S": "auto"}
+HBM_NOTE = "HBM memory clocks are never changed by UnderVolta."
 CALIBRATE_DEFAULT_START = 100
 CALIBRATE_DEFAULT_MAX = 300
 CALIBRATE_DEFAULT_STEP = 50
@@ -200,6 +206,81 @@ def norm_bdf(bdf):
     return b
 
 
+def gpu_model(name):
+    """Return 'V100S' or 'V100' from an nvidia-smi GPU name, else None."""
+    u = str(name or "").upper()
+    if re.search(r"(?<![0-9A-Z])V100S(?![0-9A-Z])", u):
+        return "V100S"
+    if re.search(r"(?<![0-9A-Z])V100(?![0-9A-Z])", u):
+        return "V100"
+    return None
+
+
+def apply_model_defaults(conf_lines, models_by_idx):
+    """Write per-slot model keys and model-aware safety defaults into conf_lines.
+
+    V100: unchanged defaults (POWER_CAP_W=200, SM_CLOCK_LOCK=1380,1380 from template).
+    V100S: POWER_CAP_W=250, SM_CLOCK_LOCK=auto (no SM lock; stock boost is ~1597 MHz,
+    HBM clocks are never touched). Mixed V100+V100S: POWER_CAP_W=200 (conservative
+    minimum so V100 is unchanged) and SM_CLOCK_LOCK=auto (so V100S is not capped to 1380).
+    """
+    out = dict(conf_lines)
+    models = sorted(set(m for m in models_by_idx.values() if m in SUPPORTED_MODELS))
+    for idx in range(4):
+        m = models_by_idx.get(idx)
+        if m in SUPPORTED_MODELS:
+            out["GPU%d_MODEL" % idx] = m
+        else:
+            out.pop("GPU%d_MODEL" % idx, None)
+    if models:
+        out["GPU_MODELS"] = ",".join(models)
+    else:
+        out.pop("GPU_MODELS", None)
+    if "V100S" in models:
+        if models == ["V100S"]:
+            out["POWER_CAP_W"] = str(MODEL_POWER_CAP_W["V100S"])
+        else:
+            out["POWER_CAP_W"] = str(min(MODEL_POWER_CAP_W[m] for m in models))
+        out["SM_CLOCK_LOCK"] = MODEL_SM_CLOCK_LOCK["V100S"]
+    return out
+
+
+def ensure_model_keys(conf_lines, gpus):
+    """Ensure per-GPU model keys / GPU_MODELS exist without changing user power settings."""
+    out = dict(conf_lines)
+    models = set(x for x in str(out.get("GPU_MODELS", "") or "").split(",") if x in SUPPORTED_MODELS)
+    for g in gpus:
+        idx = int(g["index"])
+        m = gpu_model(g.get("name"))
+        if m:
+            out["GPU%d_MODEL" % idx] = m
+            models.add(m)
+    if models:
+        out["GPU_MODELS"] = ",".join(sorted(models))
+    return out
+
+
+def autoconfig_model_notes(models_by_idx):
+    """User-facing model notes for autoconfig (V100S is untested on our reference rig)."""
+    models = sorted(set(m for m in models_by_idx.values() if m in SUPPORTED_MODELS))
+    notes = []
+    if "V100S" in models and models == ["V100S"]:
+        notes.append(
+            "autoconfig: note: Tesla V100S detected. V100S uses the same Volta GV100 VFE mechanism "
+            "but is UNTESTED on the UnderVolta reference rig (no V100S payload or reference hashes "
+            "exist). Model defaults: POWER_CAP_W=250, SM_CLOCK_LOCK=auto (no SM clock lock; V100S "
+            "stock boost is ~1597 MHz). %s Use your own V100S dump; generated payloads are untested "
+            "until verify + stress/calibrate pass." % HBM_NOTE)
+    elif "V100S" in models and "V100" in models:
+        notes.append(
+            "autoconfig: note: mixed Tesla V100 + V100S detected. Conservative model defaults: "
+            "POWER_CAP_W=200 (minimum of V100=200 and V100S=250 so V100 is unchanged; V100S runs "
+            "below its 250 W default until you raise it), SM_CLOCK_LOCK=auto (no SM clock lock so "
+            "V100S is not capped to 1380 MHz). %s V100S is UNTESTED on the UnderVolta reference rig "
+            "and has no reference payload hashes; use your own dump for each card." % HBM_NOTE)
+    return notes
+
+
 def collect_gpus():
     fields = ("index,pci.bus_id,vbios_version,name,uuid,power.limit,power.draw,"
               "temperature.gpu,temperature.memory,clocks.current.sm,clocks.current.memory,ecc.mode.current")
@@ -209,7 +290,9 @@ def collect_gpus():
         parts = [x.strip() for x in line.split(",")]
         if len(parts) == 12:
             parts[1] = norm_bdf(parts[1])
-            out.append(dict(zip(fields.split(","), parts)))
+            entry = dict(zip(fields.split(","), parts))
+            entry["model"] = gpu_model(entry.get("name")) or "unknown"
+            out.append(entry)
     out.sort(key=lambda x: int(x["index"]))
     return out
 
@@ -353,8 +436,9 @@ def plan_payloads(gpus, manifest, pdir, gpu0_offset, gpu1_offset, gpu0_payload="
         name = g.get("name", "")
         vbios = g.get("vbios_version", "")
         bdf = norm_bdf(g.get("pci.bus_id", ""))
-        if "V100" not in name:
-            raise UndervoltError("GPU%d is %r, not a Tesla V100" % (idx, name))
+        model = gpu_model(name)
+        if model is None:
+            raise UndervoltError("GPU%d is %r, not a Tesla V100 or V100S" % (idx, name))
         offset = gpu0_offset if idx == 0 else gpu1_offset
         explicit = explicit_args.get(idx, "")
         if not explicit:
@@ -380,7 +464,7 @@ def plan_payloads(gpus, manifest, pdir, gpu0_offset, gpu1_offset, gpu0_payload="
         plan.append({
             "idx": idx, "bdf": bdf, "vbios": vbios, "offset": int(offset),
             "src": str(src), "dest_name": dest_name, "sha": None, "size": None,
-            "explicit": True,
+            "explicit": True, "model": model,
         })
     return plan
 
@@ -631,11 +715,13 @@ def run_calibration(gpu_indices, start_offset, max_offset, step, probe_seconds, 
                         s["reason"] = ("max temp %.1fC >= %.1fC limit at +%d; stop stepping, back off %d -> chosen +%d"
                                        % (float(tmp), float(temp_limit), s["candidate"], backoff, s["chosen"]))
                         log("GPU%d %s" % (idx, s["reason"]))
-                    elif pwr is not None and power_limit is not None and float(pwr) >= float(power_limit):
+                    elif pwr is not None and power_limit is not None and float(pwr) >= float(
+                            power_limit.get(idx, power_limit.get(str(idx), 0.0)) if isinstance(power_limit, dict) else power_limit):
+                        plim_i = float(power_limit.get(idx, power_limit.get(str(idx), 0.0)) if isinstance(power_limit, dict) else power_limit)
                         s["chosen"] = max(start_offset, s["candidate"] - backoff)
                         s["status"] = "plateau_power"
                         s["reason"] = ("max power %.1fW >= %.1fW limit at +%d; stop stepping, back off %d -> chosen +%d"
-                                       % (float(pwr), float(power_limit), s["candidate"], backoff, s["chosen"]))
+                                       % (float(pwr), plim_i, s["candidate"], backoff, s["chosen"]))
                         log("GPU%d %s" % (idx, s["reason"]))
                     elif s["candidate"] + step > max_offset:
                         s["chosen"] = max(start_offset, s["candidate"] - backoff)
@@ -792,6 +878,7 @@ def render_conf(conf_lines, gpu_count, timestamp=None):
         lines_map.pop("GPU%d_BDF" % i, None)
         lines_map.pop("GPU%d_PAYLOAD" % i, None)
         lines_map.pop("GPU%d_OFFSET" % i, None)
+        lines_map.pop("GPU%d_MODEL" % i, None)
     for k, v in CONF_DEFAULTS.items():
         lines_map.setdefault(k, v)
     lines_map["GPU_COUNT"] = str(gpu_count)
@@ -874,6 +961,9 @@ def cmd_autoconfig(args):
         if tmp_dir:
             shutil.rmtree(tmp_dir, ignore_errors=True)
         raise
+    models_by_idx = {int(g["index"]): (gpu_model(g.get("name")) or "unknown") for g in ordered}
+    for note in autoconfig_model_notes(models_by_idx):
+        print(note)
     print(warning)
     etc = Path("/etc/v100")
     try:
@@ -887,6 +977,7 @@ def cmd_autoconfig(args):
         conf_lines = parse_conf_template(template.read_text())
     except OSError:
         conf_lines = {}
+    conf_lines = apply_model_defaults(conf_lines, models_by_idx)
     chosen = []
     try:
         for p in plan:
@@ -904,6 +995,7 @@ def cmd_autoconfig(args):
             chosen.append((p["idx"], p["bdf"], p["vbios"], p["offset"], str(dest), got))
             conf_lines["GPU%d_BDF" % p["idx"]] = p["bdf"]
             conf_lines["GPU%d_PAYLOAD" % p["idx"]] = str(dest)
+            conf_lines["GPU%d_OFFSET" % p["idx"]] = str(p["offset"])
     except (OSError, UndervoltError) as e:
         sys.exit("autoconfig: failed to install payloads (%s); %s not modified" % (e, CONF))
     finally:
@@ -931,7 +1023,7 @@ def cmd_status(args):
                 key = "GPU%d_%s" % (i, suffix)
                 if key in cfg:
                     print("  %-16s %s" % (key + ":", cfg[key]))
-        for key in ("POWER_CAP_W", "SM_CLOCK_LOCK", "FAN_PWM", "ECC_ENFORCE"):
+        for key in ("GPU_MODELS", "POWER_CAP_W", "SM_CLOCK_LOCK", "FAN_PWM", "ECC_ENFORCE"):
             if key in cfg:
                 print("  %-16s %s" % (key + ":", cfg[key]))
     print("\nservices:")
@@ -1589,7 +1681,21 @@ def cmd_calibrate(args):
     temp_line = conf_float(cfg, "TEMP_SHUTDOWN_C", 79.0)
     temp_limit = conf_float(cfg, "TEMP_HOT_C", 70.0)
     power_cap = conf_float(cfg, "POWER_CAP_W", 200.0)
-    power_limit = power_cap * 0.97
+    power_limit = {}
+    for g in gpus:
+        gi = int(g["index"])
+        gm = g.get("model") or gpu_model(g.get("name", "")) or "V100"
+        cap_i = None
+        for key in ("GPU%d_POWER_CAP_W" % gi, "%s_POWER_CAP_W" % gm):
+            if key in cfg:
+                try:
+                    cap_i = float(cfg[key])
+                    break
+                except (TypeError, ValueError):
+                    pass
+        if cap_i is None:
+            cap_i = 250.0 if gm == "V100S" else power_cap
+        power_limit[gi] = float(cap_i) * 0.97
     log_lines = []
     log_path = Path("/var/log/bee-undervolt-calibrate-%s.log"
                     % datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S"))
@@ -1609,7 +1715,7 @@ def cmd_calibrate(args):
             except UndervoltError as e:
                 log("apply: payload generation failed: %s" % e)
                 return False
-            new_lines = dict(conf_base_lines)
+            new_lines = ensure_model_keys(conf_base_lines, gpus)
             for idx in sorted(offsets):
                 dest = etc / ("gpu%d_vfe_plus%d.bin" % (idx, int(offsets[idx])))
                 ds = str(dest)
@@ -1690,6 +1796,12 @@ def cmd_calibrate(args):
         log("rollback: re-applied original config rc=%s" % rc)
         return rc == 0
 
+    for idx in sorted(g_by_idx):
+        g = g_by_idx[idx]
+        m = gpu_model(g.get("name"))
+        if m == "V100S":
+            log("calibrate: GPU%d %s is Tesla V100S (untested model on UnderVolta reference rig; "
+                "own dump required; %s)" % (idx, g.get("name"), HBM_NOTE))
     started = time.monotonic()
     result = None
     try:
@@ -1705,7 +1817,7 @@ def cmd_calibrate(args):
     rc = 0
     if result and result.get("ok"):
         chosen = result["chosen"]
-        final_lines = dict(conf_base_lines)
+        final_lines = ensure_model_keys(conf_base_lines, gpus)
         chosen_paths = set()
         missing = []
         for idx in sorted(chosen):

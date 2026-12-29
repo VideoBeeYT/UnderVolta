@@ -11,6 +11,7 @@ shell checks are skipped (reported as SKIP).
 """
 import importlib.machinery
 import importlib.util
+import json
 import os
 import shutil
 import subprocess
@@ -154,23 +155,58 @@ def test_guard_units(tmp):
         got = g._norm_bdf(raw)
         check("guard norm_bdf %r" % raw, got == want, "got %r want %r" % (got, want))
 
+    # model classification: V100S checked before V100; rejects unrelated GV100/T4/etc.
+    model_cases = [
+        ("Tesla V100-PCIE-16GB", "V100"),
+        ("Tesla V100-SXM2-32GB", "V100"),
+        ("NVIDIA Tesla V100-PCIE-32GB", "V100"),
+        ("Tesla V100S-PCIE-32GB", "V100S"),
+        ("NVIDIA Tesla V100S-PCIE-32GB", "V100S"),
+        ("Tesla V100S", "V100S"),
+        ("Tesla T4", None),
+        ("Tesla P100-PCIE-16GB", None),
+        ("Quadro GV100", None),
+        ("GeForce RTX 4090", None),
+        ("Tesla V1000", None),
+        ("NVIDIA A100-SXM4-40GB", None),
+        ("", None),
+    ]
+    for nm, want in model_cases:
+        got = g._gpu_model(nm)
+        check("guard _gpu_model(%r)=%r" % (nm, want), got == want, repr(got))
+
     fake_csv = (
         "0, Tesla V100-PCIE-16GB, GPU-aaa, 00000000:02:00.0\n"
         "1, Tesla V100-PCIE-16GB, GPU-bbb, 00000000:03:00.0\n"
         "2, GeForce RTX 4090, GPU-ccc, 00000000:04:00.0\n"
         "3, Tesla V100-SXM2-16GB, GPU-ddd, 0000:0A:00.0\n"
+        "4, Tesla V100S-PCIE-32GB, GPU-eee, 00000000:05:00.0\n"
+        "5, Tesla T4, GPU-fff, 00000000:06:00.0\n"
+        "6, Quadro GV100, GPU-ggg, 00000000:07:00.0\n"
+        "7, Tesla V1000, GPU-hhh, 00000000:08:00.0\n"
     )
     g.run = lambda args, timeout=3.0: SimpleNamespace(returncode=0, stdout=fake_csv, stderr="")
     g.GPU_NAME_MATCH = "V100"
     g._CFG["GPU_COUNT"] = "0"
     seen = g.detect_gpus()
-    check("guard detect_gpus count filters non-V100", len(g.GPUS) == 3, repr(list(g.GPUS)))
+    check("guard detect_gpus accepts V100+V100S, rejects other GPUs", len(g.GPUS) == 4, repr(list(g.GPUS)))
     check("guard detect_gpus labels include name+bdf",
           g.GPUS.get("GPU-aaa") == "GPU0 Tesla V100-PCIE-16GB (0000:02:00.0)",
           repr(g.GPUS.get("GPU-aaa")))
     check("guard detect_gpus normalizes uppercase BDF",
           any("(0000:0a:00.0)" in v for v in g.GPUS.values()), repr(g.GPUS))
-    g._CFG["GPU_COUNT"] = "4"
+    check("guard detect_gpus classifies V100S distinctly",
+          g.GPU_MODELS.get("GPU-eee") == "V100S" and g.GPU_MODELS.get("GPU-aaa") == "V100"
+          and g.GPU_MODELS.get("GPU-ddd") == "V100"
+          and all(x not in g.GPUS for x in ("GPU-ccc", "GPU-fff", "GPU-ggg", "GPU-hhh")),
+          repr(g.GPU_MODELS))
+    # V100S-only GPU_NAME_MATCH accepts only V100S; unknown/custom filters fail closed.
+    g.GPU_NAME_MATCH = "V100S"
+    g.detect_gpus()
+    check("guard GPU_NAME_MATCH=V100S selects only V100S", list(g.GPUS) == ["GPU-eee"], repr(g.GPUS))
+    g.GPU_NAME_MATCH = "V100"
+    g.detect_gpus()
+    g._CFG["GPU_COUNT"] = "5"
     try:
         g.detect_gpus()
         check("guard detect_gpus enforces GPU_COUNT", False, "no exception")
@@ -183,6 +219,15 @@ def test_guard_units(tmp):
         check("guard detect_gpus reports nvidia-smi failure", False, "no exception")
     except RuntimeError as err:
         check("guard detect_gpus reports nvidia-smi failure", "driver down" in str(err), str(err))
+    g._CFG["GPU_COUNT"] = "0"
+    g.run = lambda args, timeout=3.0: SimpleNamespace(
+        returncode=0, stdout="0, Tesla T4, GPU-t4, 00000000:09:00.0\n", stderr="")
+    try:
+        g.detect_gpus()
+        check("guard detect_gpus rejects unsupported model with clear message", False, "no exception")
+    except RuntimeError as err:
+        check("guard detect_gpus rejects unsupported model with clear message",
+              "Tesla V100 / Tesla V100S (sm_70)" in str(err), str(err))
 
     # thermal decision table sanity
     check("guard decide ok", g.decide(40, 200)[0] == 200)
@@ -244,6 +289,82 @@ def test_guard_units(tmp):
           any("run:" in c and "--power-limit=100" in c and "GPU-bbb" in c for c in calls2),
           repr(calls2))
 
+    # Per-model settings: mixed V100 (200 W, 1380 lock) + V100S (250 W, no lock).
+    g.GPUS.clear()
+    g.GPUS.update({"u-v100": "GPU0 Tesla V100-PCIE-16GB (0000:02:00.0)",
+                   "u-v100s": "GPU1 Tesla V100S-PCIE-32GB (0000:03:00.0)"})
+    g.GPU_MODELS.clear()
+    g.GPU_MODELS.update({"u-v100": "V100", "u-v100s": "V100S"})
+    g.GPU_INDICES.clear()
+    g.GPU_INDICES.update({"u-v100": 0, "u-v100s": 1})
+    for k in ("V100S_POWER_CAP_W", "V100S_SM_CLOCK_LOCK", "GPU1_POWER_CAP_W",
+              "GPU1_SM_CLOCK_LOCK", "SM_CLOCK_LOCK", "V100_SM_CLOCK_LOCK"):
+        g._CFG.pop(k, None)
+    g._CFG["V100_POWER_CAP_W"] = "200"
+    check("guard mixed model caps V100=200 V100S=250",
+          g.gpu_power_cap("u-v100") == 200 and g.gpu_power_cap("u-v100s") == 250,
+          (g.gpu_power_cap("u-v100"), g.gpu_power_cap("u-v100s")))
+    check("guard mixed model clocks V100=1380 lock, V100S=no lock",
+          g.gpu_clock_lock("u-v100") == "1380,1380" and g.gpu_clock_lock("u-v100s") is None,
+          (g.gpu_clock_lock("u-v100"), g.gpu_clock_lock("u-v100s")))
+    g._CFG["V100S_POWER_CAP_W"] = "240"
+    g._CFG["V100S_SM_CLOCK_LOCK"] = "1597,1597"
+    check("guard explicit V100S config override honored",
+          g.gpu_power_cap("u-v100s") == 240 and g.gpu_clock_lock("u-v100s") == "1597,1597")
+    g._CFG["GPU1_POWER_CAP_W"] = "230"
+    check("guard GPU<n> override precedence over model key", g.gpu_power_cap("u-v100s") == 230)
+    g._CFG["SM_CLOCK_LOCK"] = "off"
+    check("guard SM_CLOCK_LOCK=off skips lock for V100",
+          g.gpu_clock_lock("u-v100") is None, repr(g.gpu_clock_lock("u-v100")))
+    for k in ("V100S_POWER_CAP_W", "V100S_SM_CLOCK_LOCK", "GPU1_POWER_CAP_W", "SM_CLOCK_LOCK"):
+        g._CFG.pop(k, None)
+    g._CFG["V100S_POWER_CAP_W"] = "250"
+    g._CFG["V100S_SM_CLOCK_LOCK"] = "skip"
+
+    # configure() applies per-card cap/clock policy on a mixed rig.
+    conf_calls = []
+
+    def fake_verify_gpu_set():
+        g.GPUS.clear()
+        g.GPUS.update({"u-v100": "GPU0 Tesla V100-PCIE-16GB (0000:02:00.0)",
+                       "u-v100s": "GPU1 Tesla V100S-PCIE-32GB (0000:03:00.0)"})
+        g.GPU_MODELS.clear()
+        g.GPU_MODELS.update({"u-v100": "V100", "u-v100s": "V100S"})
+        g.GPU_INDICES.clear()
+        g.GPU_INDICES.update({"u-v100": 0, "u-v100s": 1})
+        return {}
+
+    g.verify_gpu_set = fake_verify_gpu_set
+    g.configured_power = lambda uuid: 200 if uuid == "u-v100" else 250
+    g.sample = lambda uuid: {
+        "ecc.mode.current": "Enabled", "ecc.mode.pending": "Enabled",
+        "retired_pages.single_bit_ecc.count": "0",
+        "retired_pages.double_bit.count": "0", "retired_pages.pending": "No",
+    }
+    g.ecc_snapshot = lambda s: {
+        "agg_corr": 0, "agg_uncorr": 0, "agg_corr_dm": 0, "agg_uncorr_dm": 0,
+        "agg_corr_rf": 0, "agg_uncorr_rf": 0, "agg_corr_l1": 0, "agg_uncorr_l1": 0,
+        "agg_corr_l2": 0, "agg_uncorr_l2": 0, "vol_corr": 0, "vol_uncorr": 0,
+    }
+    g.run = lambda args, timeout=3.0: conf_calls.append(list(args)) or SimpleNamespace(
+        returncode=0, stdout="", stderr="")
+    g._fsync_write = lambda path, text: Path(path).write_text(text)
+    g.configure()
+    check("guard configure V100 cap 200 + lgc 1380",
+          [g.SMI, "-i", "u-v100", "--power-limit=200"] in conf_calls
+          and [g.SMI, "-i", "u-v100", "-lgc", "1380,1380"] in conf_calls, repr(conf_calls))
+    check("guard configure V100S cap 250 + rgc (no 1380 lock)",
+          [g.SMI, "-i", "u-v100s", "--power-limit=250"] in conf_calls
+          and [g.SMI, "-i", "u-v100s", "-rgc"] in conf_calls
+          and [g.SMI, "-i", "u-v100s", "-lgc", "1380,1380"] not in conf_calls, repr(conf_calls))
+    base_mix = json.loads(g.BASELINE.read_text())
+    check("guard baseline records per-card model/cap/clock policy",
+          base_mix["u-v100"].get("model") == "V100" and base_mix["u-v100"].get("power_cap_w") == 200
+          and base_mix["u-v100"].get("sm_clock_lock") == "1380,1380"
+          and base_mix["u-v100s"].get("model") == "V100S"
+          and base_mix["u-v100s"].get("power_cap_w") == 250
+          and base_mix["u-v100s"].get("sm_clock_lock") == "skip", repr(base_mix))
+
     # CLI dry-run: no GPU calls, no state dir created, correct messaging.
     dry_state = tmp / "dry-state"
     env = dict(os.environ, BEE_UNDERVOLT_CONF=str(conf), V100_GUARD_STATE_DIR=str(dry_state),
@@ -251,6 +372,9 @@ def test_guard_units(tmp):
     r = subprocess.run([sys.executable, str(GUARD), "--dry-run"], capture_output=True, text=True, env=env)
     check("guard --dry-run rc 0", r.returncode == 0, r.stderr)
     check("guard --dry-run prints summary", "UnderVolta guard dry-run" in r.stdout and "host stays up" in r.stdout, r.stdout[:200])
+    check("guard --dry-run prints V100/V100S model defaults",
+          "Tesla V100 / Tesla V100S" in r.stdout and "V100S cap=" in r.stdout
+          and "V100 cap=" in r.stdout, r.stdout[:800])
     check("guard --dry-run no 'full poweroff' text", "full poweroff" not in r.stdout.lower())
     check("guard --dry-run writes no state", not dry_state.exists())
     r = subprocess.run([sys.executable, str(GUARD), "--help"], capture_output=True, text=True, env=env)
@@ -282,6 +406,12 @@ def test_guard_units(tmp):
     check("conf example FAN_PATH auto", g2._CFG.get("FAN_PATH") == "auto", repr(g2._CFG.get("FAN_PATH")))
     check("conf example GPU_COUNT int 0", g2._cfg_int("GPU_COUNT", -1) == 0)
     check("conf example FAN_PWM_CHANNELS 1,2,3", g2._fan_channel_list() == [1, 2, 3], repr(g2._fan_channel_list()))
+    check("conf example V100/V100S model policy keys",
+          g2._CFG.get("V100_POWER_CAP_W") == "200"
+          and g2._CFG.get("V100_SM_CLOCK_LOCK") == "1380,1380"
+          and g2._CFG.get("V100S_POWER_CAP_W") == "250"
+          and g2._CFG.get("V100S_SM_CLOCK_LOCK") == "skip", repr({k: g2._CFG.get(k) for k in (
+              "V100_POWER_CAP_W", "V100_SM_CLOCK_LOCK", "V100S_POWER_CAP_W", "V100S_SM_CLOCK_LOCK")}))
     check("conf example STOP_UNITS 3", len(g2.STOP_UNITS) == 3, repr(g2.STOP_UNITS))
     check("conf example NVIDIA_SMI", g2.SMI == "nvidia-smi", repr(g2.SMI))
 
@@ -571,6 +701,37 @@ def test_units_and_install_text():
     check("install.sh usage documents calibrate + dump check helper",
           all(t in usage_txt for t in ("--calibrate", "--soak-seconds", "--max-offset",
                                        "--offset", "--check-dump", "NVFlash", "sysfs")))
+    check("install.sh usage documents Tesla V100 + V100S support/untested defaults",
+          all(t in usage_txt for t in ("Tesla V100", "V100S", "UNTESTED", "250 W",
+                                       "1597", "1107", "skip", "Mixed V100 + V100S")))
+    check("install.sh preflight rejects non-V100/V100S via explicit gpu_model",
+          "def gpu_model(name):" in inst
+          and "not a supported GPU; supported: NVIDIA Tesla V100 / Tesla V100S (sm_70)" in inst
+          and '"V100" not in' not in inst)
+    check("install.sh has V100S NOTE/untested warning",
+          "Tesla V100S detected" in inst and "UNTESTED" in inst
+          and "PF_HAS_V100S" in inst)
+    try:
+        import re as _re2
+        m = _re2.search(r"def gpu_model\(name\):\n(?:    .*\n)+", pre)
+        ns = {"re": _re2}
+        exec(m.group(0), ns)
+        gm = ns["gpu_model"]
+        want_models = [("Tesla V100-PCIE-16GB", "V100"), ("Tesla V100-SXM2-32GB", "V100"),
+                       ("Tesla V100S-PCIE-32GB", "V100S"), ("NVIDIA Tesla V100S-PCIE-32GB", "V100S"),
+                       ("Tesla T4", None), ("Tesla P100-PCIE-16GB", None),
+                       ("Quadro GV100", None), ("Tesla V1000", None), ("", None)]
+        ok_all = all(gm(nm) == want for nm, want in want_models)
+        check("install preflight gpu_model accepts V100/V100S, rejects others",
+              ok_all, repr([(nm, gm(nm)) for nm, _ in want_models]))
+    except Exception as err:
+        check("install preflight gpu_model accepts V100/V100S, rejects others", False, str(err))
+    check("manifest comments document V100S (own dump, no shipped rows)",
+          "Tesla V100S" in MANIFEST.read_text() and "No V100S vBIOS rows" in MANIFEST.read_text())
+    check("systemd units mention V100/V100S",
+          "V100S" in text["v100-vfe-undervolt.service"]
+          and "V100S" in text["v100-dual-protection.service"]
+          and "V100S" in text["v100-dual-health.service"])
     # No hardcoded GPU UUIDs or specific BDF assumptions in runtime files.
     import re as _re
     uuid_re = _re.compile(r"\bGPU-[0-9a-fA-F]{8}-[0-9a-fA-F-]{8,}")

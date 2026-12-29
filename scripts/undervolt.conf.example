@@ -3,9 +3,11 @@
 # overwrites them with the GPUs actually present (up to 4, GPU0..GPU3) and
 # payloads generated locally from your own vBIOS dump (none are shipped).
 # Default floor is a SINGLE UNIFORM +100 for every GPU (GPU0..GPU3): GPU numbering
-# says nothing about silicon. Matching a vBIOS does NOT make an offset safe for
-# your silicon. Verify + stress + soak, or use `sudo bee-undervolt calibrate`
-# for a smart per-GPU offset search; lower/raise only with explicit overrides.
+# says nothing about silicon. Runtime offsets are PER-GPU after calibration or
+# explicit overrides (e.g. the reference rig settled on GPU0 +200 / GPU1 +100
+# after +300 soak failed on GPU1 only). Matching a vBIOS does NOT make an offset
+# safe for your silicon. Verify + stress + soak, or use `sudo bee-undervolt
+# calibrate` for a smart per-GPU offset search.
 GPU0_BDF=0000:02:00.0
 GPU0_PAYLOAD=/etc/v100/gpu0_vfe_plus100.bin
 GPU1_BDF=0000:03:00.0
@@ -15,11 +17,29 @@ GPU1_PAYLOAD=/etc/v100/gpu1_vfe_plus100.bin
 # GPU3_BDF=0000:05:00.0
 # GPU3_PAYLOAD=/etc/v100/gpu3_vfe_plus100.bin
 
-# Safety envelope
+# Safety envelope (global fallback + per-model overrides below)
+# Supported GPUs: NVIDIA Tesla V100 (all form factors) and Tesla V100S
+# (PCIe 32GB). Both are GV100 sm_70 and use the same VFE mechanism. The guard
+# detects each card's model independently, so mixed V100 + V100S systems get
+# per-card power cap / clock policy. HBM/memory clocks are NEVER changed by
+# UnderVolta (V100 stays 877 MHz stock; V100S stays 1107 MHz stock).
+# V100S is UNTESTED on the UnderVolta reference rig: dump your own V100S vBIOS
+# (no manifest hash exists for V100S), generate payloads from that dump, start
+# at the uniform +100 floor or use --calibrate, and verify + stress + soak.
 POWER_CAP_W=200
 POWER_SAFE_W=100
 ECC_ENFORCE=1
 SM_CLOCK_LOCK=1380,1380
+# Per-model policy (precedence: GPU<n>_KEY > MODEL_KEY > model default > global).
+# V100: reference undervolt target: 1380 MHz SM lock, 200 W cap, HBM 877 stock.
+V100_POWER_CAP_W=200
+V100_SM_CLOCK_LOCK=1380,1380
+# V100S PCIe 32GB: stock boost ~1597 MHz (base 1245), HBM2e ~1107 MHz
+# (1134 GB/s), 250 W TDP. Do NOT lock it to 1380 MHz or throttle it to 200 W;
+# skip SM clock lock (also accepted: none/off/disabled/auto/stock) and keep
+# its 250 W stock cap. HBM clocks are never touched.
+V100S_POWER_CAP_W=250
+V100S_SM_CLOCK_LOCK=skip
 # Fan control (optional): auto-detects ONLY a Fintek F71889A/F71882 controller
 # (f71882fg) on the motherboard; V100 cards have no onboard fans. On other
 # boards auto-detection cleanly skips fan control (guard logs "skipped").
@@ -42,8 +62,9 @@ TEMP_RECOVER_C=60
 POLL_SECONDS=2
 ECC_FAST_MS=100
 
-# Auto-detection: GPU_NAME_MATCH is a case-insensitive substring of nvidia-smi name.
-# GPU_COUNT=0 means any number of matching V100s; autoconfig sets the detected count.
+# Auto-detection: GPU_NAME_MATCH default V100 accepts both Tesla V100 and Tesla
+# V100S (model is classified per card); set V100S to require V100S only.
+# GPU_COUNT=0 means any number of supported V100/V100S cards; autoconfig sets count.
 GPU_NAME_MATCH=V100
 GPU_COUNT=0
 # Services the guard stops on thermal critical / emergency (comma-separated, may be empty)

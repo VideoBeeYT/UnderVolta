@@ -1,5 +1,5 @@
 [Unit]
-Description=V100 guard heartbeat deadman check
+Description=V100/V100S guard heartbeat deadman check
 After=v100-dual-health.service
 
 [Service]

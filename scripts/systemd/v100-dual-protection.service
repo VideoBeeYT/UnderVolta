@@ -1,5 +1,5 @@
 [Unit]
-Description=Configure Tesla V100 power cap / ECC / persistence / fans
+Description=Configure Tesla V100/V100S per-model power cap / ECC / persistence / fans
 After=systemd-modules-load.service v100-vfe-undervolt.service
 Wants=systemd-modules-load.service
 

@@ -1,6 +1,51 @@
 # Technical report - UnderVolta
 
-## 1. Test hardware
+## 0. Supported GPUs
+
+UnderVolta supports **NVIDIA Tesla V100 (all form factors)** and **NVIDIA Tesla
+V100S PCIe 32GB**. Both are Volta GV100 (`sm_70`).
+
+| | Tesla V100 (all form factors) | Tesla V100S PCIe 32GB |
+| --- | --- | --- |
+| GPU / arch | GV100, `sm_70` | GV100, `sm_70` |
+| Memory | 16/32 GB HBM2, stock 877 MHz (never changed) | 32 GB HBM2e, stock ~1107 MHz (~1134 GB/s, never changed) |
+| SM clock | guard locks 1380 MHz | NOT locked to 1380 MHz; stock boost ~1597 MHz, base 1245 MHz |
+| Power | 200 W guard cap, 100 W emergency safe cap | 250 W TDP / 250 W cap (per-card profile) |
+| Cooling | passive dual-slot, no onboard fans | passive dual-slot, no onboard fans |
+| vBIOS / payload | own exact-version dump required; our two reference vBIOS in manifest metadata | different V100S vBIOS versions; own dump required; NOT in our manifest |
+
+- V100S uses the same RAM-only VFE mechanism but is **not in our reference
+  vBIOS manifest and we have no V100S hardware on our test rig**. V100S
+  undervolt settings are untested here; there are no measured V100S power-savings
+  claims. Users must dump their own V100S vBIOS, check it with `--check-dump`,
+  and generate payloads locally (`tools/build_vfe_payload.py`, `--gpuN-dump`,
+  explicit payloads). Unknown/unsupported V100S layouts still fail closed.
+- Uniform +100 offset floor applies to both; for V100S use `verify` + hard
+  stress + `calibrate` (300 s soak default) and back off on any anomaly before
+  persisting.
+- Mixed V100 + V100S systems are handled per card: model is classified per GPU
+  from the `nvidia-smi` name (V100S token checked before V100; unsupported GPUs
+  refused), each card needs its own vBIOS dump and gets its own payload and
+  per-GPU offset. Guard power/clock policy is per card with precedence
+  `GPU<n>_POWER_CAP_W`/`GPU<n>_SM_CLOCK_LOCK` > `<MODEL>_POWER_CAP_W`/`<MODEL>_SM_CLOCK_LOCK`
+  > model default > global `POWER_CAP_W`/`SM_CLOCK_LOCK` > defaults:
+  - V100: `V100_POWER_CAP_W=200`, `V100_SM_CLOCK_LOCK=1380,1380` (200 W cap +
+    SM 1380 MHz lock, HBM stock 877 MHz).
+  - V100S: `V100S_POWER_CAP_W=250`, `V100S_SM_CLOCK_LOCK=skip` (250 W stock
+    cap, no SM lock; stock boost ~1597 MHz / base 1245 MHz; HBM2e ~1107 MHz
+    never changed). `skip`/`auto`/`none`/`off`/`disabled`/`no`/`false`/`0`/empty
+    mean do not run `-lgc`; the guard runs `-rgc` to release any prior lock and
+    logs skipped.
+  - Thermal tiers, ECC, fans and emergency cap (`POWER_SAFE_W`) are shared;
+    calibration uses each GPU's model power cap for its power limit/plateau
+    (V100 200 W -> 194 W limit; V100S 250 W -> 242.5 W limit) and the same
+    70 C TEMP_HOT_C thermal stop, without touching clocks.
+  - Config records `GPU<n>_MODEL` and `GPU_MODELS`; `GPU_NAME_MATCH=V100`
+    (default) accepts both models, `GPU_NAME_MATCH=V100S` restricts to V100S.
+- Reference manifest rows cover only our two V100 cards (`88.00.8D.00.08` and
+  `88.00.4F.00.04`); there are no V100S manifest rows.
+
+## 1. Test hardware (reference rig - V100 cards only)
 
 - 2x NVIDIA Tesla V100-PCIE-16GB (`sm_70`), reference BDFs `0000:02:00.0` and `0000:03:00.0`
 - Reference host: Xeon E5-1650, 16 GB host RAM, Ubuntu 24.04, NVIDIA proprietary driver `580.178.04` / `580.196.07` (used during the original research and validation)
@@ -10,9 +55,9 @@
 - Safety envelope: ECC on, 200 W power cap, 85% fan PWM via the motherboard Fintek F71889A (`f71882fg`), SM clock locked at 1380 MHz, stock HBM clock **877.5 MHz** (never overclock memory).
 - **Test conditions for all reported results:** 2x V100-PCIE-16GB on the reference host above, locked SM 1380 MHz, HBM 877 MHz, 200 W cap, 85% fan duty via Fintek F71889A, ambient not controlled, limited cards and runs; results vary by workload, card and ambient.
   - **Install-time hard stress (30 s only, NOT a sustained soak):** max temp 48 C, max power 175.7 W, min SM 1380 MHz, 0 ECC/Xid/memory errors, hashes identical to stock.
-  - **Sustained soak (measured):** old +300 failed after ~94 s on GPU1 (Xid 172/48/13); uniform +100 floor completed 300 s clean (max temp 65.0 C, max power 205.9 W, 0 ECC/Xid/memory errors, hashes identical). See the table in section 3.
+  - **Sustained soak (measured):** old +300 failed after ~94 s on **GPU1 only** (Xid 172/48/13); GPU0 did NOT fail and stayed at +200. Fresh soak at per-card **GPU0 +200 / GPU1 +100** passed 300 s cleanly: 0 ECC/Xid/memory errors, hashes identical, `max_temp=65.0 C`, `max_power=210.2 W`, `min_sm=690 MHz` transient under the 65 C warm-tier 130 W cap (restored 200 W after ~120 s; idle/normal 1380 MHz). Reference rig persisted at GPU0 +200 / GPU1 +100.
 - **No modified NVIDIA firmware is shipped.** The two reference boards' payloads are not in current HEAD; `payloads/` holds documentation and metadata/hashes only. Firmware payload binaries were removed from current history via rewrite; old unlinked commits may stay cached/reachable by commit SHA on GitHub until GitHub Support purges them (or the repo is recreated). Do not claim they are fully purged while cached.
-- V100 cards are passive with **no onboard fans**; cooling is provided by chassis/radiator fans on the motherboard. Fan auto-detect only handles the Fintek F71889A (`f71882fg`); boards without it skip fan control cleanly or use manual `FAN_PATH`.
+- V100 and V100S cards are passive with **no onboard fans**; cooling is provided by chassis/radiator fans on the motherboard. Fan auto-detect only handles the Fintek F71889A (`f71882fg`); boards without it skip fan control cleanly or use manual `FAN_PATH`.
 
 > The reference rig's two cards have different vBIOS versions and therefore need different payload bases and lengths. Always build each payload from that card's own vBIOS dump; never reuse another firmware's payload.
 
@@ -57,8 +102,11 @@ After editing, every additive checksum of every PCI/NPDS image must be repaired 
 ### 2.3 Payloads, local build and vBIOS versions (fail closed)
 
 - **No `.bin` payloads are shipped.** `payloads/manifest.tsv` keeps only
-  metadata/SHA-256 hashes of the two reference boards' tested payloads; there
-  are no binaries to copy. The repo contains no modified NVIDIA firmware.
+  metadata/SHA-256 hashes of the two reference V100 boards' tested payloads;
+  there are no binaries to copy. The repo contains no modified NVIDIA firmware.
+  **V100S is not in the manifest** (we have no V100S reference hardware): a
+  V100S card must be supplied with its own vBIOS dump/payload, and unknown or
+  unsupported V100S VFE layouts fail closed just like unknown V100 layouts.
 - `install.sh` / `bee-undervolt autoconfig` auto-detect **every visible card's**
   PCI BDF and vBIOS version (`nvidia-smi`). Each card is handled independently:
   1. **Explicit payload** built from that card's own dump:
@@ -126,7 +174,7 @@ After editing, every additive checksum of every PCI/NPDS image must be repaired 
 
 ## 3. Ladder results (our 2 cards only)
 
-**Conditions:** 2x Tesla V100-PCIE-16GB, SM clock locked 1380 MHz, HBM 877 MHz, 200 W power cap, 85% fan PWM via Fintek F71889A motherboard controller, 60 s full Tensor Core stress (`stress_clock.py` hard load; legacy `hard_stress.cu` 8 s runs, 29 samples for the ladder). Limited runs and only two cards; results vary with workload, card and ambient. We do not promise these savings on every job.
+**Conditions (V100 cards only; no V100S measurements exist):** 2x Tesla V100-PCIE-16GB, SM clock locked 1380 MHz, HBM 877 MHz, 200 W power cap, 85% fan PWM via Fintek F71889A motherboard controller, 60 s full Tensor Core stress (`stress_clock.py` hard load; legacy `hard_stress.cu` 8 s runs, 29 samples for the ladder). Limited runs and only two V100 cards; results vary with workload, card and ambient. We do not promise these savings on every job, and none of these numbers are V100S results (V100S is untested on our rig; no V100S savings are claimed).
 
 This ladder is the original research data (short tests) on our two cards. Full logs are in `results/`. **The +300 power values below are short tests only; they are NOT sustained results:** a live 300 s soak at the old +300 failed on GPU1 after ~94 s, so +300 must not be presented as safe or sustained.
 
@@ -134,13 +182,14 @@ This ladder is the original research data (short tests) on our two cards. Full l
 | --- | ---: | --- |
 | Install-time hard stress (NOT a sustained soak) | 30 s | max temp 48 C, max power 175.7 W, min SM clock 1380 MHz, 0 ECC/Xid/memory errors, hashes identical to stock |
 | Sustained soak at old +300 | failed at ~94 s | FAILED on GPU1: Xid 172 (`LRF, Uncorrectable SRAM error in GPC 5 TPC 2`), Xid 48 uncorrectable ECC, Xid 13 Graphics Exception. Guard's 100 ms fast ECC watcher latched `emergency.lock` and halted workloads cleanly at 61 C / 186.2 W / 1380 MHz (50 s mix + ~44 s tc) |
-| Sustained soak at uniform +100 floor | 300 s (mix/tc/mem x2) | STRESS OK; 0 ECC/Xid/memory errors; deterministic hashes identical to stock; max temp 65.0 C; max power 205.9 W. At 65 C the guard warm tier temporarily capped power at 130 W on GPU0/GPU1 and restored 200 W after ~120 s cooldown; min SM 712 MHz was a transient under that thermal cap (idle normally 1380 MHz) |
+| Sustained soak at old +300 | failed at ~94 s | FAILED on **GPU1 only**: Xid 172 (`LRF, Uncorrectable SRAM error in GPC 5 TPC 2`), Xid 48 uncorrectable ECC, Xid 13 Graphics Exception. Guard's 100 ms ECC watcher latched `emergency.lock` and halted workloads cleanly at 61 C / 186.2 W / 1380 MHz. GPU0 did NOT fail and stayed at +200 |
+| Sustained soak at corrected per-card offsets (GPU0 +200 / GPU1 +100) | 300 s (6 phases x 50 s: mix/tc/mem x2) | **STRESS OK**; 0 ECC/Xid/memory errors; deterministic hashes identical to stock on both GPUs; `max_temp=65.0 C`, `max_power=210.2 W`, `min_sm=690 MHz`. 65 C hit the guard warm tier: temporary 130 W cap restored to 200 W after ~120 s cooldown; min SM 690 MHz was transient under that cap (idle/normal 1380 MHz). Reference rig persisted at GPU0 +200 / GPU1 +100 |
 
 The 48 C / 175.7 W figures come from the 30 s install-time hard stress only and
-must not be read as sustained temperature/power. After the +300 GPU1 failure we
-backed **both** cards down to the uniform +100 floor and re-applied from our own
-dumps; the full 300 s soak then completed clean. Results depend on workload,
-card, cooling and ambient; ambient was not controlled.
+must not be read as sustained temperature/power. After the GPU1 +300 failure,
+GPU1 was backed down to +100 while GPU0 stayed at +200 (GPU0 did not fail); the
+fresh 300 s soak at **GPU0 +200 / GPU1 +100** passed cleanly as above. Results
+depend on workload, card, cooling and ambient; ambient was not controlled.
 
 | Offset | GPU0 power | GPU1 power | Notes |
 | ---: | ---: | ---: | --- |
@@ -166,8 +215,8 @@ SM clocks stayed at 1380 MHz (max reported 1380 MHz) during all runs; temperatur
 - Legacy MMA result hash stock vs undervolt: `d97072205727570d` (identical)
 - 60 s `hard_stress` short soak with tensor + FFMA loads clean per card (short tests only; a 300 s soak at +300 later failed on GPU1 as above)
 - ECC corrected/uncorrected 0/0, retired pages 0/0, no Xid events during the short validation
-- Live sustained checks: 300 s at old +300 FAILED on GPU1 (~94 s, Xid 172 LRF SRAM error in GPC 5 TPC 2 + Xid 48 uncorrectable ECC + Xid 13); 300 s at uniform +100 floor clean (max temp 65.0 C, max power 205.9 W, 0 ECC/Xid/memory errors, hashes identical; transient 130 W warm-tier cap and 712 MHz min SM explained above)
-- Undervolt failure modes can be **silent wrong results**, not just crashes. The default is the uniform +100 floor for every card because cards vary in silicon quality and a matching vBIOS does not make an offset safe; use smart `calibrate` (default 300 s soak) or a full 300 s soak before persisting/raising.
+- Live sustained checks: 300 s at old +300 FAILED on **GPU1 only** (~94 s, Xid 172 LRF SRAM error in GPC 5 TPC 2 + Xid 48 uncorrectable ECC + Xid 13 Graphics Exception; guard halted workloads at 61 C / 186.2 W / 1380 MHz). GPU0 did NOT fail and stayed at +200. Corrected test-rig offsets are GPU0 +200 / GPU1 +100; fresh 300 s soak at that configuration passed (STRESS OK, 0 ECC/Xid/memory errors, hashes identical, `max_temp=65.0 C`, `max_power=210.2 W`, `min_sm=690 MHz` transient under warm-tier 130 W cap restored after ~120 s).
+- Undervolt failure modes can be **silent wrong results**, not just crashes. The default for new/unknown cards is the uniform +100 floor because cards vary in silicon quality and a matching vBIOS does not make an offset safe; offsets are expected to differ per card (calibrate chooses per GPU). Use smart `calibrate` (default 300 s soak) or a full 300 s soak before persisting/raising.
 
 The current installer and CLI use `scripts/stress/bee_gpu_stress.cu` for deterministic `tc_hash`, `fp64_hash` and `mem_hash` verification against stock hashes saved per GPU UUID.
 
@@ -195,8 +244,8 @@ The BDFs and payload paths are generated by `install.sh` / `bee-undervolt autoco
 
 `scripts/v100-guard.py --configure` is run by `v100-dual-protection.service` (which first tries `modprobe f71882fg` with a non-fatal error). It:
 
-- sets persistence mode on, ECC on (`nvidia-smi -e 1` when `ECC_ENFORCE=1`), the power cap (`POWER_CAP_W`, default 200 W), and the SM clock lock (`nvidia-smi -lgc 1380,1380` if `SM_CLOCK_LOCK` is set);
-- sets fan PWM from `FAN_PWM` (default 217 = 85%) on channels 1..`FAN_CHANNELS` only when a supported controller is present. Auto-detect handles only the motherboard Fintek F71889A (`f71882fg`, `/sys/devices/platform/f71882fg.*`); an explicit `FAN_PATH` can point at a compatible sysfs controller; values `none`/`skip`/`off` disable fan control cleanly with a skipped/no-controller log (never a failure). V100 cards are passive with no onboard fans; cooling comes from chassis/radiator fans on the motherboard;
+- classifies each GPU as V100 or V100S (rejecting unsupported GPUs) and applies per-card model policy: persistence on, ECC on (`nvidia-smi -e 1` when `ECC_ENFORCE=1`), per-card power cap (`GPU<n>_POWER_CAP_W` > `<MODEL>_POWER_CAP_W` > model default > global `POWER_CAP_W`; V100 200 W, V100S 250 W) and per-card SM clock lock (V100 `-lgc 1380,1380`; V100S lock skipped and `-rgc` releases any prior lock when the setting is `skip`/`auto`/`none`/`off`/etc.). HBM clocks are never touched (V100 877 MHz, V100S ~1107 MHz);
+- sets fan PWM from `FAN_PWM` (default 217 = 85%) on channels 1..`FAN_CHANNELS` only when a supported controller is present. Auto-detect handles only the motherboard Fintek F71889A (`f71882fg`, `/sys/devices/platform/f71882fg.*`); an explicit `FAN_PATH` can point at a compatible sysfs controller; values `none`/`skip`/`off` disable fan control cleanly with a skipped/no-controller log (never a failure). V100 and V100S cards are passive with no onboard fans; cooling comes from chassis/radiator fans on the motherboard;
 - samples baseline ECC/retired-page counters per GPU UUID and writes `/run/v100-guard/baseline.json`. Preexisting counters are recorded as warning-only baseline; the guard acts only on new faults.
 - config parsing strips shell-style inline comments and quoted values; `nvidia-smi`, `journalctl`, `systemctl`, `pkill` are resolved from `PATH`.
 
@@ -216,7 +265,7 @@ If no matching GPUs are visible, the guard writes a standby baseline and runs un
   2. Stops configured `STOP_UNITS` (`project-neo.service`, `qwen4.service`, `chinook-qwen4.service` by default), kills known server process patterns, and terminates/kills all remaining GPU compute PIDs.
   3. Sets every GPU to `POWER_SAFE_W` (default 100 W) and sets fans to the configured duty when a fan controller is configured.
   4. Writes a timestamped diagnostic snapshot `/var/log/v100-emergency-<stamp>.log` plus `/var/log/v100-emergency-latest.log`, syncs, and stays up with the latch in place.
-- **Clearing the latch**: `sudo bee-undervolt emergency-clear` stops deadman timer/service and health, removes the latch, restores `POWER_CAP_W` on every GPU, **restarts `v100-dual-protection.service` so `guard --configure` records a fresh ECC/Xid baseline**, then restarts `v100-dual-health.service` and `v100-deadman.timer` (verifying both active; exit 2 on any failure). Without that protection reconfigure, persistent aggregate ECC counters from the fault can immediately re-latch the lock when health restarts. Aggregate double-bit counters can persist until driver reload; after our GPU1 Xid 48 failure, backing both cards down to +100 produced a clean 300 s stress. Inspect the logs and ECC counters first; if a real hardware-like fault recurs at the lower offset, revert to stock.
+- **Clearing the latch**: `sudo bee-undervolt emergency-clear` stops deadman timer/service and health, removes the latch, restores `POWER_CAP_W` on every GPU, **restarts `v100-dual-protection.service` so `guard --configure` records a fresh ECC/Xid baseline**, then restarts `v100-dual-health.service` and `v100-deadman.timer` (verifying both active; exit 2 on any failure). Without that protection reconfigure, persistent aggregate ECC counters from the fault can immediately re-latch the lock when health restarts. Aggregate double-bit counters can persist until driver reload; after our GPU1 Xid 48 failure, GPU1 was backed down to +100 while GPU0 stayed at +200, and the fresh 300 s soak at GPU0 +200 / GPU1 +100 passed cleanly (max temp 65.0 C, max power 210.2 W, 0 errors, hashes identical). Inspect the logs and ECC counters first; if a real hardware-like fault recurs at the lower offset, revert to stock.
 - When invoked externally via `v100-guard.py --emergency "<reason>"` (deadman path), the guard detects GPUs first so it can still drop power caps and snapshot.
 
 `scripts/v100-deadman.py` is triggered by `v100-deadman.timer` (`OnBootSec=30s`, then every 5 s) via the oneshot `v100-deadman.service` (`TimeoutStartSec=45`). It does nothing when the emergency lock exists, when no heartbeat exists, when the heartbeat has `armed=false`, or when the heartbeat age is at most `V100_DEADMAN_MAX_AGE` (default 60 s). It also skips only when `v100-dual-health.service` is deliberately stopped (`ActiveState` `inactive` or `deactivating`): a crashed/`failed` guard unit is still treated as supposed-to-run, so an armed heartbeat stale beyond 60 s triggers the deadman. It then calls `v100-guard.py --emergency "<reason>"` with a 35 s timeout. The guard writes an initial armed heartbeat before its first poll, so restarting it after a long deliberate stop does not false-trigger the deadman. Stop `v100-deadman.timer` and `v100-dual-health.service` together for maintenance.
@@ -238,6 +287,14 @@ If no matching GPUs are visible, the guard writes a standby baseline and runs un
 6. Raise offsets only after clean results (smart `calibrate` with its 300 s default soak/backoff, or rerun try with explicit `--offset` / `--gpu0-offset` / `--gpu1-offset` and a 300 s soak). Do not jump to our +200/+300 reference values; those were short tests on our two cards only and +300 failed a 300 s soak on GPU1. A matching vBIOS does not make an offset safe.
 7. After clean soak and reboot tests, persist: `sudo bee-undervolt persist` or `sudo ./install.sh ... --persist`. Reboot, check `status`, `verify`, `stress --hard --seconds 300`, fan duty/RPM mapping, and guard logs.
 8. Back off one step on any anomaly; keep the 200 W cap, 85% fan duty (or chassis cooling), ECC, and guard enabled.
+
+For **V100S PCIe 32GB**: use the same try/verify/stress/calibrate flow, but
+dump the V100S card's own vBIOS (not in manifest, no V100S hardware tested on
+our rig; no V100S savings claims), keep its 250 W cap and skipped SM clock lock
+(auto boost ~1597 / base 1245), never change its ~1107 MHz HBM clock, apply
+only the uniform +100 floor initially, and persist only after a clean 300 s
+soak/calibration with backoff on any anomaly. Unsupported V100S VFE layouts
+fail closed.
 
 Legacy kernels and ladder helpers remain in `scripts/stress/` (`verify_kernel.cu`, `verify_mma.cu`, `hard_stress.cu`, `stress_clock.py`, `ecc_guard.py`, `ecc_stress.py`) for reference.
 
@@ -262,7 +319,7 @@ sudo reboot
 
 - Checks repo files, root, `systemctl`, `python3` (and `/usr/bin/python3`), `nvidia-smi`, visible GPUs, and (unless `--no-apply`/`--force`) that no GPU compute processes are running.
 - `--calibrate` requires the nvcc-built stress/verify binary even with `--force`, rejects `--offset`/`--gpu*-offset`, `--gpuN-payload`, and `--no-apply`, and requires the user's own vBIOS dump for every detected GPU; it runs `bee-undervolt calibrate [--soak-seconds S] [--max-offset N]` before the installer's final verify + hard stress. With `--persist` success enables the four boot units afterward; otherwise boot units remain off.
-- Runs a **read-only preflight before installing or copying anything**: every GPU must have an explicit payload (`--gpuN-payload`), a dump (`--gpuN-dump` or auto-detected `/etc/v100/gpuN_vbios_backup.rom`, N = 0..3; installer copies `--gpuN-dump` files there after preflight). A dump's vBIOS must match the detected card; if a generated payload matches a manifest metadata row its size/SHA-256 must match or it is refused. Non-V100 GPUs, more than 4 GPUs, non-contiguous indices, non-positive offsets, unknown/mismatched vBIOS, or missing payload/dump abort with exit 1 before any file, config, or service is changed.
+- Runs a **read-only preflight before installing or copying anything**: every GPU must have an explicit payload (`--gpuN-payload`), a dump (`--gpuN-dump` or auto-detected `/etc/v100/gpuN_vbios_backup.rom`, N = 0..3; installer copies `--gpuN-dump` files there after preflight). A dump's vBIOS must match the detected card; if a generated payload matches a manifest metadata row its size/SHA-256 must match or it is refused. Unsupported GPUs (only V100/V100S are accepted), more than 4 GPUs, non-contiguous indices, non-positive offsets, unknown/mismatched vBIOS, or missing payload/dump abort with exit 1 before any file, config, or service is changed.
 - Installs only metadata/docs from `payloads/` (no `.bin` firmware), the config template, scripts, CLI with symlinks, and systemd units.
 - Compiles `scripts/stress/bee_gpu_stress.cu` with `nvcc -O3 -arch=sm_70` to `/usr/local/libexec/bee-undervolt/bee_gpu_stress`. If `nvcc` is missing or compilation fails, it warns and sets `STRESS_OK=0`.
 - Builds payloads from the user's own vBIOS dumps by calling
@@ -314,9 +371,9 @@ It reads the user's own full vBIOS dump, checks that its vBIOS version matches `
 - applies the GPU0 offset/payload to GPU index 0 and the GPU1 offset to all GPU indices >= 1;
 - mixed vBIOS versions across cards work when every card is covered by its own dump/payload.
 
-`/etc/v100/undervolt.conf` is sourced by the injector and parsed by the guard and CLI. Template keys: `GPU0_BDF`, `GPU0_PAYLOAD`, `GPU1_BDF`, `GPU1_PAYLOAD` (commented templates for `GPU2`/`GPU3` too; calibration also records selected `GPU<n>_OFFSET`), `POWER_CAP_W=200`, `POWER_SAFE_W=100`, `ECC_ENFORCE=1`, `SM_CLOCK_LOCK=1380,1380`, `FAN_PATH=auto` (only Fintek F71889A auto-detect; `none`/`skip`/`off` disables fan control cleanly), `FAN_PWM=217`, `FAN_CHANNELS=3`, optional `FAN_PWM_CHANNELS` (explicit PWM channel list), `TEMP_WARM_C=65`, `TEMP_HOT_C=70`, `TEMP_CRIT_C=75`, `TEMP_SHUTDOWN_C=79`, `MEM_TEMP_SHUTDOWN_C=80`, `TEMP_RECOVER_C=60`, `POLL_SECONDS=2`, `ECC_FAST_MS=100`, `GPU_NAME_MATCH=V100`, `GPU_COUNT=0` (autoconfig writes the detected count), `STOP_UNITS`, `NVIDIA_SMI=nvidia-smi`. Guard-only optional keys (defaults in code) include `POWER_WARM_W=130`, `POWER_HOT_W=115`, `POWER_CRIT_W=95`, `RECOVER_SECS=120`.
+`/etc/v100/undervolt.conf` is sourced by the injector and parsed by the guard and CLI. Template keys: `GPU0_BDF`, `GPU0_PAYLOAD`, `GPU1_BDF`, `GPU1_PAYLOAD` (commented templates for `GPU2`/`GPU3` too; autoconfig records per-card `GPU<n>_MODEL` + `GPU_MODELS`; calibration records selected `GPU<n>_OFFSET`), `V100_POWER_CAP_W=200`, `V100_SM_CLOCK_LOCK=1380,1380`, `V100S_POWER_CAP_W=250`, `V100S_SM_CLOCK_LOCK=skip` (optional per-slot `GPU<n>_POWER_CAP_W` / `GPU<n>_SM_CLOCK_LOCK` override model keys; `SM_CLOCK_LOCK=skip|auto|none|off|disabled|no|false|0|""` disables the lock), `POWER_CAP_W=200`, `POWER_SAFE_W=100`, `ECC_ENFORCE=1`, `SM_CLOCK_LOCK=1380,1380`, `FAN_PATH=auto` (only Fintek F71889A auto-detect; `none`/`skip`/`off` disables fan control cleanly), `FAN_PWM=217`, `FAN_CHANNELS=3`, optional `FAN_PWM_CHANNELS` (explicit PWM channel list), `TEMP_WARM_C=65`, `TEMP_HOT_C=70`, `TEMP_CRIT_C=75`, `TEMP_SHUTDOWN_C=79`, `MEM_TEMP_SHUTDOWN_C=80`, `TEMP_RECOVER_C=60`, `POLL_SECONDS=2`, `ECC_FAST_MS=100`, `GPU_NAME_MATCH=V100` (accepts both V100 and V100S; set `V100S` to require V100S only), `GPU_COUNT=0` (autoconfig writes the detected count), `STOP_UNITS`, `NVIDIA_SMI=nvidia-smi`. Guard-only optional keys (defaults in code) include `POWER_WARM_W=130`, `POWER_HOT_W=115`, `POWER_CRIT_W=95`, `RECOVER_SECS=120`.
 
-The guard auto-detects matching GPUs by name/UUID (no hardcoded UUIDs) and the Fintek F71889A fan path; if no supported controller exists it skips fan control cleanly and reports it. V100 cards are passive with no onboard fans.
+The guard auto-detects matching GPUs by name/UUID (no hardcoded UUIDs) and the Fintek F71889A fan path; if no supported controller exists it skips fan control cleanly and reports it. V100 and V100S cards are passive with no onboard fans.
 
 **Fan discovery/linking:** `sudo /usr/local/libexec/v100-fan-max.sh --discover [--dry-run] [--no-thermal]` scans hwmon/platform PWM channels and `fan*_input` RPM sensors, safely pulses each PWM channel one at a time (bounded duty, original state restored), maps PWM to RPM sensors (handling Fintek channel-index offsets), optionally runs a short bounded GPU warmup with `bee_gpu_stress` to correlate GPU temperature response, then persists `FAN_PATH` and `FAN_PWM_CHANNELS` in `/etc/v100/undervolt.conf` and verifies duty readback. Selection prefers GPU-thermal-linked channels, then RPM-responsive channels, then controllable-PWM fallback (warns response unconfirmed). It refuses if an emergency lock exists or GPUs are too hot. Boards with no controllable PWM fans cleanly persist `FAN_PATH=skip`. `FAN_PATH=auto` only auto-detects Fintek F71889A (`f71882fg`); other controllers need an explicit compatible sysfs path or manual cooling policy. Without `FAN_PWM_CHANNELS`, channels `1..FAN_CHANNELS` are used.
 

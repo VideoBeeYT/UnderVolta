@@ -1,5 +1,5 @@
 [Unit]
-Description=Tesla V100 fail-safe thermal/ECC/Xid guard
+Description=Tesla V100/V100S fail-safe thermal/ECC/Xid guard
 Requires=v100-dual-protection.service
 After=v100-dual-protection.service v100-vfe-undervolt.service
 StartLimitIntervalSec=20

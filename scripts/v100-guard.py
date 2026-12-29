@@ -1,9 +1,15 @@
 #!/usr/bin/env python3
-"""Fail-safe Tesla V100 guard (1-4 GPUs, stock clocks, configured power cap).
+"""Fail-safe Tesla V100 / V100S guard (1-4 GPUs, model-specific power/clock policy).
 
-- Configured power cap (default 200 W), ECC + persistence enforced, motherboard
-  fan controller (Fintek f71882fg) held at the configured duty if present.
-- Monitors EACH detected V100 independently every 2 s: temperature, power,
+- Supports NVIDIA Tesla V100 (all form factors) and Tesla V100S (PCIe 32GB),
+  both GV100 sm_70. Rejects other GPUs. Detects each card's model independently
+  so mixed V100 + V100S systems get per-card power cap and SM clock lock:
+  V100 defaults to 200 W cap + 1380,1380 SM lock; V100S defaults to 250 W
+  (stock TDP) + NO SM clock lock (stock boost ~1597 MHz). HBM/memory clocks are
+  NEVER changed by the guard (V100 877 MHz, V100S 1107 MHz stay stock).
+- ECC + persistence enforced, motherboard fan controller (Fintek f71882fg)
+  held at the configured duty if present; thermal/e emergency behavior shared.
+- Monitors EACH detected GPU independently every 2 s: temperature, power,
   clocks, ECC volatile+aggregate counters, retired pages, and kernel Xid
   events. GPUs, fans and limits are auto-detected/loaded from undervolt.conf.
 - Any NEW ECC error (corrected or uncorrected), any new retired page/blacklist,
@@ -30,6 +36,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 GPUS = {}
+GPU_MODELS = {}
+GPU_INDICES = {}
 CONF_PATH = Path(os.environ.get("BEE_UNDERVOLT_CONF", "/etc/v100/undervolt.conf"))
 
 
@@ -148,6 +156,66 @@ XID_RE = re.compile(r"NVRM: Xid.*")
 ECC_FAST_MS = _cfg_int("ECC_FAST_MS", 100)
 GPU_NAME_MATCH = _CFG.get("GPU_NAME_MATCH", "V100")
 STOP_UNITS = tuple(u.strip() for u in _CFG.get("STOP_UNITS", "project-neo.service,qwen4.service,chinook-qwen4.service").split(",") if u.strip())
+SUPPORTED_GPU_TEXT = "NVIDIA Tesla V100 / Tesla V100S (sm_70)"
+# Per-model safe defaults. V100S is a 250 W TDP card with ~1597 MHz stock boost;
+# forcing 1380 MHz or a 200 W cap would throttle it. V100 keeps global config.
+MODEL_DEFAULTS = {
+    "V100S": {"POWER_CAP_W": 250, "SM_CLOCK_LOCK": "skip"},
+}
+CLOCK_LOCK_SKIP_VALUES = ("", "skip", "none", "off", "disabled", "no", "false", "0", "auto", "stock")
+
+
+def _gpu_model(name):
+    """Classify a GPU name as 'V100S', 'V100', or None (unsupported).
+
+    Checks V100S first with token boundaries so 'V100' can never mask V100S,
+    and 'GV100'/'V1000' are not mistaken for a Tesla V100.
+    """
+    n = str(name or "").upper()
+    if re.search(r"(?<![0-9A-Z])V100S(?![0-9A-Z])", n):
+        return "V100S"
+    if re.search(r"(?<![0-9A-Z])V100(?![0-9A-Z])", n):
+        return "V100"
+    return None
+
+
+def _gpu_setting(uuid, key, default):
+    """Per-card setting precedence: GPU<n>_KEY -> MODEL_KEY -> model default -> KEY -> default."""
+    model = GPU_MODELS.get(uuid)
+    idx = GPU_INDICES.get(uuid)
+    keys = []
+    if idx is not None:
+        keys.append("GPU%s_%s" % (idx, key))
+    if model:
+        keys.append("%s_%s" % (model, key))
+    for k in keys:
+        v = _CFG.get(k)
+        if v is not None and str(v).strip() != "":
+            return str(v).strip()
+    if model and model in MODEL_DEFAULTS and key in MODEL_DEFAULTS[model]:
+        return str(MODEL_DEFAULTS[model][key])
+    v = _CFG.get(key)
+    if v is not None and str(v).strip() != "":
+        return str(v).strip()
+    return str(default)
+
+
+def _parse_int_value(value, default):
+    try:
+        return int(float(value))
+    except Exception:
+        return int(default)
+
+
+def gpu_power_cap(uuid):
+    return _parse_int_value(_gpu_setting(uuid, "POWER_CAP_W", POWER_MAX), POWER_MAX)
+
+
+def gpu_clock_lock(uuid):
+    v = _gpu_setting(uuid, "SM_CLOCK_LOCK", LOCK_SM_CLOCK).strip()
+    if v.lower() in CLOCK_LOCK_SKIP_VALUES:
+        return None
+    return v
 ECC_WATCH_FIELDS = (
     "uuid,ecc.errors.corrected.volatile.total,ecc.errors.uncorrected.volatile.total,"
     "ecc.errors.corrected.aggregate.total,ecc.errors.uncorrected.aggregate.total,"
@@ -342,26 +410,48 @@ def detect_gpus():
     proc = run([SMI, "--query-gpu=index,name,uuid,pci.bus_id", "--format=csv,noheader"], timeout=5.0)
     if proc.returncode != 0:
         raise RuntimeError("nvidia-smi GPU query failed: %s" % (proc.stderr or proc.stdout).strip())
-    found, seen = {}, {}
+    found, seen, models, indices = {}, {}, {}, {}
     for line in proc.stdout.strip().splitlines():
         parts = [p.strip() for p in line.split(",")]
         if len(parts) < 4:
             continue
         idx, name, uuid, bdf = parts[:4]
         bdf = _norm_bdf(bdf)
-        if GPU_NAME_MATCH and GPU_NAME_MATCH.lower() not in name.lower():
+        model = _gpu_model(name)
+        if not model:
             continue
+        match = str(GPU_NAME_MATCH or "")
+        if match:
+            ml = match.lower()
+            if ml == "v100":
+                pass  # default: accept both Tesla V100 and Tesla V100S
+            elif ml == "v100s":
+                if model != "V100S":
+                    continue
+            elif ml not in name.lower():
+                continue
         if not uuid:
             continue
         found[uuid] = "GPU%s %s (%s)" % (idx, name, bdf)
         seen[uuid] = name
+        models[uuid] = model
+        try:
+            indices[uuid] = int(idx)
+        except Exception:
+            indices[uuid] = None
     if not found:
-        raise RuntimeError("no GPU matching %r found (check GPU_NAME_MATCH)" % GPU_NAME_MATCH)
+        raise RuntimeError("no supported GPU found: need %s; GPU_NAME_MATCH=%r"
+                           % (SUPPORTED_GPU_TEXT, GPU_NAME_MATCH))
     want = _cfg_int("GPU_COUNT", 0)
     if want and len(found) != want:
-        raise RuntimeError("expected %d GPU(s), found %d matching %r" % (want, len(found), GPU_NAME_MATCH))
+        raise RuntimeError("expected %d GPU(s), found %d matching %s"
+                           % (want, len(found), SUPPORTED_GPU_TEXT))
     GPUS.clear()
     GPUS.update(found)
+    GPU_MODELS.clear()
+    GPU_MODELS.update(models)
+    GPU_INDICES.clear()
+    GPU_INDICES.update(indices)
     return seen
 
 
@@ -706,21 +796,26 @@ def configure():
         return
     baseline = {}
     for uuid, label in GPUS.items():
+        model = GPU_MODELS.get(uuid, "V100")
+        cap = gpu_power_cap(uuid)
+        lock = gpu_clock_lock(uuid)
         try:
             ops = [
                 (["-pm", "1"], "persistence on"),
                 (["-e", "1" if ECC_ENFORCE else "0"], "ECC on" if ECC_ENFORCE else "ECC off"),
-                (["--power-limit=%d" % POWER_MAX], "%d W cap" % POWER_MAX),
+                (["--power-limit=%d" % cap], "%d W cap" % cap),
             ]
-            if LOCK_SM_CLOCK:
-                ops.append((["-lgc", LOCK_SM_CLOCK], "SM clock lock %s" % LOCK_SM_CLOCK))
+            if lock:
+                ops.append((["-lgc", lock], "SM clock lock %s" % lock))
+            else:
+                ops.append((["-rgc"], "SM clock lock skipped (release any prior lock)"))
             for args, desc in ops:
                 proc = run([SMI, "-i", uuid] + args, timeout=3.0)
                 if proc.returncode != 0:
                     log("%s %s failed: %s (continuing in monitor mode)" % (label, desc, (proc.stderr or proc.stdout).strip()))
             limit = configured_power(uuid)
-            if limit != POWER_MAX:
-                log("%s power-limit readback %r != %d (continuing; guard will enforce)" % (label, limit, POWER_MAX))
+            if limit != cap:
+                log("%s power-limit readback %r != %d (continuing; guard will enforce)" % (label, limit, cap))
             s = sample(uuid)
         except Exception as err:
             log("%s configure/sample failed: %s; guard standby" % (label, err))
@@ -755,9 +850,11 @@ def configure():
             "vol_corr": e["vol_corr"], "vol_uncorr": e["vol_uncorr"],
             "retired_s": ret_s, "retired_d": ret_d, "pending": pending,
             "ecc_mode": (s["ecc.mode.current"], s["ecc.mode.pending"]), "label": label,
+            "model": model, "power_cap_w": cap, "sm_clock_lock": lock or "skip",
         }
-        log("configured %s: power=%r W, ECC=%s/%s, persistence=on, aggECC=%d (dm=%d rf=%d l1=%d l2=%d), aggUncorr=%d, volCorr=%d, retired=%d/%d pending=%s, %s"
-            % (label, limit, s["ecc.mode.current"], s["ecc.mode.pending"],
+        log("configured %s [%s]: cap=%d W (readback=%r), clock_lock=%s, ECC=%s/%s, persistence=on, aggECC=%d (dm=%d rf=%d l1=%d l2=%d), aggUncorr=%d, volCorr=%d, retired=%d/%d pending=%s, %s"
+            % (label, model, cap, limit, lock or "skip",
+               s["ecc.mode.current"], s["ecc.mode.pending"],
                e["agg_corr"], e["agg_corr_dm"], e["agg_corr_rf"], e["agg_corr_l1"], e["agg_corr_l2"],
                e["agg_uncorr"], e["vol_corr"], ret_s, ret_d, pending, fan_report()))
     baseline["configured_at"] = time.time()
@@ -803,11 +900,18 @@ def main():
     if sys.argv[1:] and sys.argv[1] == "--dry-run":
         print("UnderVolta guard dry-run (no GPU calls, no files written)")
         print("config: %s" % CONF_PATH)
-        print("gpus: name_match=%r expected=%d (0=any)" % (GPU_NAME_MATCH, _cfg_int("GPU_COUNT", 0)))
-        print("power: cap=%d W safe=%d W tiers warm=%dC/%dW hot=%dC/%dW crit=%dC/%dW recover=%dC/%ds"
+        print("gpus: supported=%s | name_match=%r expected=%d (0=any)"
+              % (SUPPORTED_GPU_TEXT, GPU_NAME_MATCH, _cfg_int("GPU_COUNT", 0)))
+        print("power: default cap=%d W safe=%d W tiers warm=%dC/%dW hot=%dC/%dW crit=%dC/%dW recover=%dC/%ds"
               % (POWER_MAX, POWER_SAFE, TEMP_WARM, POWER_WARM, TEMP_HOT, POWER_HOT,
                  TEMP_CRIT, POWER_CRIT, TEMP_RECOVER, RECOVER_SECS))
-        print("temp shutdown: gpu>=%d C mem>=%d C | ecc_enforce=%s | sm_clock_lock=%r"
+        v100_cap = _parse_int_value(_CFG.get("V100_POWER_CAP_W", POWER_MAX), POWER_MAX)
+        v100_lock = _CFG.get("V100_SM_CLOCK_LOCK", LOCK_SM_CLOCK)
+        v100s_cap = _parse_int_value(_CFG.get("V100S_POWER_CAP_W", MODEL_DEFAULTS["V100S"]["POWER_CAP_W"]), 250)
+        v100s_lock = _CFG.get("V100S_SM_CLOCK_LOCK", MODEL_DEFAULTS["V100S"]["SM_CLOCK_LOCK"])
+        print("model defaults: V100 cap=%dW clock_lock=%r | V100S cap=%dW clock_lock=%r (HBM clocks never changed)"
+              % (v100_cap, v100_lock, v100s_cap, v100s_lock))
+        print("temp shutdown: gpu>=%d C mem>=%d C | ecc_enforce=%s | global sm_clock_lock=%r"
               % (TEMP_SHUTDOWN, MEM_TEMP_SHUTDOWN, ECC_ENFORCE, LOCK_SM_CLOCK))
         print("fan: %s duty=%d/255 channels=%s | poll=%ds fast_ecc=%dms"
               % (_fan_status(), FAN_DUTY, ",".join(str(c) for c in _fan_channel_list()),
@@ -867,10 +971,15 @@ def main():
             log("WARNING baseline missing for %s; entering standby" % label)
             standby_loop("baseline missing for %s" % label)
             return
-        limit = configured_power(uuid) or POWER_MAX
-        st[uuid] = {"limit": limit, "cool_since": None, "base": b, "alerted": False}
-    log("guard starting: %s | cap %d W | tiers %d/%d/%d C -> %d/%d/%d W | shutdown>=%d C | fast ECC %dms | %s"
-        % (", ".join(GPUS.values()), POWER_MAX, TEMP_WARM, TEMP_HOT, TEMP_CRIT,
+        cap = gpu_power_cap(uuid)
+        limit = configured_power(uuid) or cap
+        st[uuid] = {"limit": limit, "cap": cap, "model": GPU_MODELS.get(uuid, "V100"),
+                    "cool_since": None, "base": b, "alerted": False}
+    cap_txt = ", ".join("%s[%s cap=%dW lock=%s]" % (
+        label, GPU_MODELS.get(uuid, "V100"), gpu_power_cap(uuid), gpu_clock_lock(uuid) or "skip")
+        for uuid, label in GPUS.items())
+    log("guard starting: %s | tiers %d/%d/%d C -> %d/%d/%d W | shutdown>=%d C | fast ECC %dms | %s"
+        % (cap_txt, TEMP_WARM, TEMP_HOT, TEMP_CRIT,
            POWER_WARM, POWER_HOT, POWER_CRIT, TEMP_SHUTDOWN, ECC_FAST_MS, fan_report()))
     # Publish a fresh armed heartbeat immediately so a guard restart after a
     # long stop cannot be mistaken for a stale/hung guard before the first poll.
@@ -911,7 +1020,8 @@ def main():
                 pending = s["retired_pages.pending"].strip().lower() == "yes"
                 cur_mode = (s["ecc.mode.current"], s["ecc.mode.pending"])
                 b = x["base"]
-                hb["gpus"][uuid] = {"label": label, "temp": temp, "mem_temp": mem_temp, "power": power, "limit": limit_actual,
+                hb["gpus"][uuid] = {"label": label, "model": x.get("model"), "cap": x.get("cap"),
+                                    "temp": temp, "mem_temp": mem_temp, "power": power, "limit": limit_actual,
                                     "sm_clock": s["clocks.current.sm"], "mem_clock": s["clocks.current.memory"],
                                     "vol_corr": vol_c, "vol_uncorr": vol_u, "agg_corr": agg_c, "agg_uncorr": agg_u,
                                     "retired_s": ret_s, "retired_d": ret_d, "pending": pending,
@@ -966,11 +1076,12 @@ def main():
                             log("%s restoring power limit failed: %s" % (label, (p.stderr or p.stdout).strip()))
                 if temp <= TEMP_RECOVER:
                     x["cool_since"] = x["cool_since"] or time.monotonic()
-                    if x["limit"] != POWER_MAX and time.monotonic() - x["cool_since"] > RECOVER_SECS:
-                        p = run([SMI, "-i", uuid, "--power-limit=%d" % POWER_MAX], timeout=2.0)
+                    cap = x.get("cap", gpu_power_cap(uuid))
+                    if x["limit"] != cap and time.monotonic() - x["cool_since"] > RECOVER_SECS:
+                        p = run([SMI, "-i", uuid, "--power-limit=%d" % cap], timeout=2.0)
                         if p.returncode == 0:
-                            x["limit"] = POWER_MAX
-                            log("%s cooled to %d C for %ds -> power limit restored to %d W" % (label, temp, RECOVER_SECS, POWER_MAX))
+                            x["limit"] = cap
+                            log("%s cooled to %d C for %ds -> power limit restored to %d W" % (label, temp, RECOVER_SECS, cap))
                 else:
                     x["cool_since"] = None
             hot = any((g.get("temp") or 0) >= TEMP_WARM or (g.get("mem_temp") or 0) >= 70 for g in hb["gpus"].values())
