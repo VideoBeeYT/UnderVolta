@@ -72,9 +72,12 @@ d.polygon([(sc(cx + 4), sc(cy - 20)), (sc(cx - 13), sc(cy + 3)), (sc(cx - 1), sc
 
 text(136, 38, "UnderVolta", F_TITLE, TEXT)
 text(140, 132, "RAM-only VFE undervolt for Tesla V100 (sm_70)", F_SUB, MUTED)
-chip(1290, 56, "NO FLASH WRITES", GREEN)
-chip(1290, 100, "STOCK 1380 MHz", BLUE)
-chip(1476, 100, "ECC + GUARD", AMBER)
+_chips = [("NO FLASH WRITES", GREEN), ("STOCK 1380 MHz", BLUE), ("ECC + GUARD", AMBER)]
+_cw = [d.textlength(lbl, font=F_TINY) / S + 28 for lbl, _ in _chips]
+_cx = W - 60 - sum(_cw) - 12 * (len(_chips) - 1)
+for (lbl, col), w in zip(_chips, _cw):
+    chip(_cx, 58, lbl, col)
+    _cx += w + 12
 
 # divider
 d.line([(sc(60), sc(186)), (sc(W - 60), sc(186))], fill=BORDER, width=sc(2))
