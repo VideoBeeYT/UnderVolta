@@ -362,7 +362,7 @@ def make_gpu():
     c = Canvas(1600, 1000, grid=True)
     c.header("Tesla V100, undervolted",
              "Same 1380 MHz clock. Less power. No flash writes.",
-             [("NO FLASH WRITES", GREEN), ("STOCK 1380 MHz", BLUE), ("HBM 877 MHz", AMBER)],
+             [("NO FLASH WRITES", GREEN), ("NO SHIPPED PAYLOADS", BLUE), ("START +20 / +35", AMBER)],
              title_size=60)
 
     # ---------------- left illustration card ----------------
@@ -491,17 +491,17 @@ def make_gpu():
     w2 = c.pill(88 + w1 + 14, ly, "HBM stays stock 877 MHz", GREEN, h=34, size=14.5)
     c.pill(88 + w1 + w2 + 28, ly, "ECC + guard", AMBER, h=34, size=14.5)
     c.text(cx0 + 28, cy0 + 548,
-           "Physical SPI flash is never written. Reboot or rmmod nvidia restores stock.",
-           15.5, "regular", MUTED)
+           "Flash is never written; reboot restores stock. Fans: Fintek F71889A only; V100 cards are passive.",
+           15, "regular", MUTED)
 
     # ---------------- right callout cards ----------------
     right = [
         ("RAM-ONLY VBIOS OVERRIDE", BLUE, icon_chip,
-         "A per-GPU payload is written to the driver's RAM registry (vbios=) before adapters initialize. The VFE curve shifts up: lower voltage at the same 1380 MHz clock."),
+         "Build a payload from your own vBIOS dump (none is shipped), then load it into the driver's RAM registry (vbios=). Lower voltage at the same 1380 MHz clock."),
         ("HBM STAYS STOCK 877 MHz", GREEN, icon_db,
-         "Only the VFE voltage/frequency table is edited. HBM clock, memory timings and ECC behavior are untouched, so recovered memory pages are never put at extra risk."),
+         "Only the VFE table is edited. HBM clock (877 MHz), timings and ECC are untouched. Start at +20 / +35: vBIOS match does not make an offset safe on every card."),
         ("ECC + GUARD", AMBER, icon_shield,
-         "Four systemd units watch the cards from boot: 100 ms ECC watcher, 2 s thermal/Xid telemetry, emergency latch with snapshot, and an independent deadman timer."),
+         "Opt-in boot units (persist) watch the cards: 100 ms ECC watcher, 2 s thermal/Xid telemetry, emergency latch + snapshot, independent deadman timer."),
     ]
     ry = 192
     for title, col, icon, body in right:
@@ -517,9 +517,9 @@ def make_gpu():
     by = 812
     c.rrect(60, by, 1480, 88, fill=(15, 29, 50), outline=BORDER, r=18)
     stats = [
-        ("TESTED", "2x V100-PCIE-16GB", BLUE),
-        ("DEFAULT OFFSETS", "GPU0 +200  /  GPU1 +300", GREEN),
-        ("FULL-LOAD SAVING", "-22.1%  /  -20.2%", AMBER),
+        ("TEST BOX", "2x V100-PCIE-16GB (our 2 cards)", BLUE),
+        ("START OFFSETS", "GPU0 +20  /  GPU1 +35", GREEN),
+        ("OUR RESULT AT +300", "-22.1%  /  -20.2%", AMBER),
         ("ROLLBACK", "reboot restores stock", PURPLE),
     ]
     for i, (lab, desc, col) in enumerate(stats):
@@ -537,8 +537,8 @@ def make_gpu():
 def make_install_flow():
     c = Canvas(1600, 1000, grid=True)
     c.header("One-command install",
-             "Clone, run sudo ./install.sh, and end with a verified, protected undervolt",
-             [("ONE COMMAND", GREEN), ("SHA-256 MATCHED", BLUE), ("AUTO-DISABLE ON FAIL", AMBER)],
+             "Clone, run sudo ./install.sh, try in RAM first, persist only when proven",
+             [("ONE COMMAND", GREEN), ("TRY IN RAM FIRST", BLUE), ("PERSIST OPT-IN", AMBER)],
              title_size=62)
 
     # command bar
@@ -557,13 +557,13 @@ def make_install_flow():
         cx += c.text_w(part, 19, kind) + 16
 
     steps = [
-        ("1", "Detect GPUs + vBIOS", "Check root, driver and idle GPUs. Read each V100 vBIOS version and PCI BDF.", BLUE, icon_chip, "PRE-FLIGHT"),
-        ("2", "Match payload", "Look up exact vBIOS + offset in manifest.tsv. Verify size and SHA-256.", GREEN, icon_doc, "MANIFEST"),
-        ("3", "Build tools", "Compile bee_gpu_stress with nvcc -O3 -arch=sm_70 into /usr/local/libexec.", BLUE, icon_gear, "NVCC"),
-        ("4", "Save stock hashes", "Record deterministic TC, FP64 and HBM memory hashes per GPU UUID.", PURPLE, icon_db, "REFERENCE"),
-        ("5", "Apply RAM override", "Stop guard, inject vbios= per GPU, restart protection + health + deadman.", AMBER, icon_bolt, "RAM ONLY"),
-        ("6", "Verify + stress", "Compare hashes with stock, then run the 30 s mix / tc / mem hard stress.", GREEN, icon_shield, "HARD GATE"),
-        ("7", "Enable boot guard", "Four systemd units re-apply the payload and protect every boot.", AMBER, icon_lock, "SYSTEMD"),
+        ("1", "Detect GPUs + vBIOS", "Check root, driver, idle GPUs, Python and nvcc. Read each V100 vBIOS + BDF.", BLUE, icon_chip, "PRE-FLIGHT"),
+        ("2", "Build your payload", "Run tools/build_vfe_payload.py on your own vBIOS dump; no firmware is shipped.", GREEN, icon_doc, "OWN VBIOS"),
+        ("3", "Build tools", "Compile bee_gpu_stress with nvcc -O3 -arch=sm_70.", BLUE, icon_gear, "NVCC"),
+        ("4", "Save stock hashes", "Record deterministic TC, FP64 and HBM hashes per GPU UUID.", PURPLE, icon_db, "REFERENCE"),
+        ("5", "Try RAM override", "Apply for this boot only. Persistent units stay off until persist.", AMBER, icon_bolt, "TRY ONLY"),
+        ("6", "Verify + stress", "Compare hashes with stock; run 30 s hard stress now, soak 60-300 s.", GREEN, icon_shield, "HARD GATE"),
+        ("7", "Persist when proven", "Run bee-undervolt persist (or install.sh --persist) to enable boot units.", AMBER, icon_lock, "OPT-IN"),
     ]
     x0, cw, gap = 75, 190, 20
     y0, ch = 254, 372
@@ -595,14 +595,14 @@ def make_install_flow():
     icon_check(c, 100, iy + 46, 22, GREEN)
     c.text(136, iy + 24, "Safe by default", 22, "bold", GREEN)
     c.paragraph(86, iy + 68,
-                "If post-apply hash verify or stress fails, all four boot services are disabled automatically. A reboot always restores stock firmware: SPI flash is never written.",
+                "Any failed check stops the try; nothing persistent is enabled. A reboot restores stock; SPI flash is never written. Unknown vBIOS is refused safely.",
                 668, size=15, kind="regular", fill=TEXT, lh=22)
 
     c.rrect(810, iy, 730, ih, fill=CARD, outline=BORDER, r=18)
     icon_chip(c, 850, iy + 46, 19, AMBER)
     c.text(886, iy + 24, "Before you start", 22, "bold", AMBER)
     c.paragraph(836, iy + 68,
-                "Linux + systemd, python3, NVIDIA driver, CUDA toolkit (nvcc), root, idle GPUs. Without nvcc the guard is installed but the undervolt is NOT enabled. --force bypasses busy/nvcc gates (not recommended).",
+                "Python3, systemd, NVIDIA driver, CUDA (nvcc), root, idle GPUs. Start low: +20 GPU0 / +35 GPU1. A vBIOS match alone does not make an offset safe.",
                 668, size=15, kind="regular", fill=TEXT, lh=22)
 
     c.footer()
@@ -615,17 +615,17 @@ def make_install_flow():
 def make_guard_flow():
     c = Canvas(1600, 1000, grid=True)
     c.header("Boot guard + deadman",
-             "Four systemd units turn a first fault into a latched, inspected stop - never a silent crash",
+             "Opt-in boot units (persist): a first fault becomes a latched, inspected stop",
              [("100 ms ECC WATCHER", GREEN), ("2 s TELEMETRY", BLUE), ("NO AUTO POWEROFF", AMBER)],
              title_size=60)
 
     # boot order row
-    c.text(60, 178, "BOOT ORDER  (after systemd-modules-load, udev, local-fs)", 13, "bold", MUTED)
+    c.text(60, 178, "BOOT ORDER ONCE PERSISTED  (after systemd-modules-load, udev, local-fs)", 13, "bold", MUTED)
     units = [
         ("1", "v100-vfe-undervolt.service", BLUE,
-         "Inject per-GPU vbios= payloads from RAM before the NVIDIA adapters initialize. Uses /etc/v100/undervolt.conf."),
+         "Inject per-GPU vbios= payloads built from your own vBIOS dump before adapters initialize."),
         ("2", "v100-dual-protection.service", BLUE,
-         "Persistence on, ECC on, 200 W cap, SM lock 1380, fans 85% (PWM 217). Records the fault baseline."),
+         "Persistence on, ECC on, 200 W cap, SM lock 1380, fans 85% (Fintek F71889A; PWM 217). Baseline."),
         ("3", "v100-dual-health.service", GREEN,
          "Guard daemon. Runs the 100 ms ECC watcher and 2 s telemetry loop. Writes heartbeat.json."),
         ("4", "v100-deadman.timer", AMBER,
@@ -749,13 +749,13 @@ def make_stress_matrix():
     x2, y2, w2, h2 = 840, 190, 700, 310
     c.rrect(x2, y2, w2, h2, fill=CARD, outline=BORDER, r=20)
     c.text(x2 + 24, y2 + 18, "2. Safety envelope", 25, "bold", TEXT)
-    c.text(x2 + 24, y2 + 54, "Always enforced by protection + guard services.", 15.5, "regular", MUTED)
+    c.text(x2 + 24, y2 + 54, "Always enforced; start at +20 GPU0 / +35 GPU1 and soak first.", 15.5, "regular", MUTED)
     safety = [
         ("ECC ON", GREEN, "corrected & uncorrected watched"),
         ("200 W CAP", BLUE, "configured power limit"),
         ("SM 1380 MHz", PURPLE, "clock lock under load"),
         ("HBM 877 MHz", AMBER, "memory never overclocked"),
-        ("FANS 85% DEFAULT", BLUE, "PWM 217 via f71882fg"),
+        ("FANS 85% DEFAULT", BLUE, "Fintek F71889A only (PWM 217)"),
         ("GUARD + DEADMAN", GREEN, "100 ms ECC + 2 s telemetry"),
     ]
     sw = 206

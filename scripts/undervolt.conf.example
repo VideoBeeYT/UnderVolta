@@ -1,24 +1,35 @@
 # UnderVolta configuration (sourced by the injector; parsed by guard/CLI).
 # BDFs and payload paths below are example values: install.sh / autoconfig
-# overwrites them with the GPUs actually present (up to 4, GPU0..GPU3).
+# overwrites them with the GPUs actually present (up to 4, GPU0..GPU3) and
+# payloads generated locally from your own vBIOS dump (none are shipped).
+# Defaults are conservative offsets (+20 GPU0, +35 GPU1+); matching a vBIOS
+# does NOT make an offset safe for your silicon. Raise only after verify,
+# stress and soak.
 GPU0_BDF=0000:02:00.0
-GPU0_PAYLOAD=/etc/v100/gpu0_vfe_plus200.bin
+GPU0_PAYLOAD=/etc/v100/gpu0_vfe_plus20.bin
 GPU1_BDF=0000:03:00.0
-GPU1_PAYLOAD=/etc/v100/gpu1_vfe_plus300.bin
+GPU1_PAYLOAD=/etc/v100/gpu1_vfe_plus35.bin
 # GPU2_BDF=0000:04:00.0
-# GPU2_PAYLOAD=/etc/v100/gpu2_vfe_plus300.bin
+# GPU2_PAYLOAD=/etc/v100/gpu2_vfe_plus35.bin
 # GPU3_BDF=0000:05:00.0
-# GPU3_PAYLOAD=/etc/v100/gpu3_vfe_plus300.bin
+# GPU3_PAYLOAD=/etc/v100/gpu3_vfe_plus35.bin
 
 # Safety envelope
 POWER_CAP_W=200
 POWER_SAFE_W=100
 ECC_ENFORCE=1
 SM_CLOCK_LOCK=1380,1380
-# FAN_PATH=auto finds a Fintek f71882fg controller; none/skip/off disables fan control.
+# Fan control (optional): auto-detects ONLY a Fintek F71889A/F71882 controller
+# (f71882fg) on the motherboard; V100 cards have no onboard fans. On other
+# boards auto-detection cleanly skips fan control (guard logs "skipped").
+# FAN_PATH=skip|none|off disables; a manual hwmon/platform path is honored.
+# FAN_PWM_CHANNELS is an optional PWM channel list (e.g. 1,3) set by discovery;
+# if empty, channels 1..FAN_CHANNELS are used. Discovery:
+#   sudo /usr/local/libexec/v100-fan-max.sh --discover
 FAN_PATH=auto
 FAN_PWM=217
 FAN_CHANNELS=3
+FAN_PWM_CHANNELS=1,2,3
 
 # Thermal tiers (keep the GPU cool; undervolted cards normally sit ~35-45 C)
 TEMP_WARM_C=65

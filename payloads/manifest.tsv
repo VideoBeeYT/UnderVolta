@@ -1,5 +1,16 @@
 VBIOS	OFFSET	GPU_HINT	FILE	SHA256	BYTES
-# Reference payloads shipped in this repository. Installer matches GPU vBIOS + requested offset.
+# METADATA/HASHES ONLY - no modified NVIDIA firmware binaries are shipped in this repo.
+# Payloads are generated locally from YOUR OWN vBIOS dump (tools/build_vfe_payload.py,
+# install.sh --gpu0-dump/--gpu1-dump, or bee-undervolt autoconfig --gpuN-dump) or
+# supplied explicitly (--gpu0-payload/--gpu1-payload). Rows below are known-good
+# reference hashes for the reference rig's exact vBIOS + offsets (+200/+300, NOT
+# defaults); matching a vBIOS never implies an offset is safe for your silicon.
+# Columns: VBIOS  OFFSET  GPU_HINT  expected-file  SHA256  BYTES
+# Conservative defaults first (generate locally from your own dump); then the
+# reference rig's tested high offsets. Other positive offsets (<=500) can be
+# generated from your own dump and are not checked against these rows.
+88.00.8D.00.08	20	0	gpu0_vfe_plus20.bin	4199774a7552d6616f212afaa786c75eda1f15229e5155d2bf74f61a0a716f08	339968
+88.00.4F.00.04	35	1	gpu1_vfe_plus35.bin	c8a378815ffe7cc85ab62b57ce79d518806a8bfe645a70eafef9af611374ea79	327680
 88.00.8D.00.08	200	0	gpu0_vfe_plus200.bin	ecde395525fd5ec3205f0f239304bdb4b238265ba6599db4c91f9443f5a11f95	339968
 88.00.8D.00.08	300	0	gpu0_vfe_plus300.bin	f888b979a360a09a1cf593c69066a25cd17cca7784022275ff053f58dfadf8c8	339968
 88.00.4F.00.04	300	1	gpu1_vfe_plus300.bin	259b65ec9ddee3f833b5ae9c950706a82930df12540e2d075657fcc0bef0e2b0	327680

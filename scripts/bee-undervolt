@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""bee-undervolt -- manage BeeUndervolt-V100 (RAM VFE undervolt + guard + stress).
+"""bee-undervolt -- manage UnderVolta (RAM VFE undervolt + guard + stress).
 
 Typical use:
   sudo bee-undervolt status
@@ -19,6 +19,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -59,6 +60,18 @@ CONF_DEFAULTS = {
     "FAN_PWM": "217",
     "GPU_NAME_MATCH": "V100",
 }
+DEFAULT_GPU0_OFFSET = 20
+DEFAULT_GPU1_OFFSET = 35
+PERSIST_UNITS = [
+    "v100-vfe-undervolt.service",
+    "v100-dual-protection.service",
+    "v100-dual-health.service",
+    "v100-deadman.timer",
+]
+PAYLOAD_BUILDER_NAME = "build_vfe_payload.py"
+PAYLOAD_BUILDER_INSTALLED = Path("/usr/local/libexec/bee-undervolt") / PAYLOAD_BUILDER_NAME
+PAYLOAD_BUILDER_ENV = "BEE_VFE_PAYLOAD_TOOL"
+DUMP_AUTODETECT_FMT = "/etc/v100/gpu%d_vbios_backup.rom"
 STRESS_JSON_PREFIX = "BEE_STRESS_JSON "
 
 
@@ -276,8 +289,17 @@ def validate_offset(name, val):
         raise UndervoltError("%s must be a positive MHz-equivalent VFE offset, got %d" % (name, val))
 
 
-def plan_payloads(gpus, manifest, pdir, gpu0_offset, gpu1_offset, gpu0_payload="", gpu1_payload=""):
-    """Validate GPUs and choose payload files without touching the filesystem."""
+def plan_payloads(gpus, manifest, pdir, gpu0_offset, gpu1_offset, gpu0_payload="", gpu1_payload="",
+                  gpu2_payload="", gpu3_payload=""):
+    """Validate GPUs and choose payload files without touching the filesystem.
+
+    UnderVolta does not ship prebuilt binary payloads and the CLI never copies
+    prebuilt .bin files. Every detected GPU needs a user-supplied payload
+    (explicit payload path, or a payload generated from the user's own vBIOS
+    dump and passed in through gpuN_payload). `manifest`/`pdir` remain accepted
+    for compatibility with the installer preflight; they are metadata only.
+    """
+    del manifest, pdir
     if not gpus:
         raise UndervoltError("no GPUs visible")
     if len(gpus) > 4:
@@ -291,6 +313,8 @@ def plan_payloads(gpus, manifest, pdir, gpu0_offset, gpu1_offset, gpu0_payload="
         raise UndervoltError("GPU indices are not contiguous from 0: %s" % ", ".join(str(i) for i in idxs))
     validate_offset("--gpu0-offset", gpu0_offset)
     validate_offset("--gpu1-offset", gpu1_offset)
+    explicit_args = {0: gpu0_payload or "", 1: gpu1_payload or "",
+                     2: gpu2_payload or "", 3: gpu3_payload or ""}
     plan = []
     for g in ordered:
         idx = int(g["index"])
@@ -299,55 +323,93 @@ def plan_payloads(gpus, manifest, pdir, gpu0_offset, gpu1_offset, gpu0_payload="
         bdf = norm_bdf(g.get("pci.bus_id", ""))
         if "V100" not in name:
             raise UndervoltError("GPU%d is %r, not a Tesla V100" % (idx, name))
-        if idx == 0:
-            offset = gpu0_offset
-            explicit = gpu0_payload or ""
-        elif idx == 1:
-            offset = gpu1_offset
-            explicit = gpu1_payload or ""
-        else:
-            offset = gpu1_offset
-            explicit = ""
-        sha = None
-        size = None
-        if explicit:
-            src = Path(explicit).expanduser().resolve()
-            if not src.is_file():
-                raise UndervoltError("explicit payload for GPU%d not found: %s" % (idx, src))
-            if src.stat().st_size <= 0:
-                raise UndervoltError("explicit payload for GPU%d is empty: %s" % (idx, src))
-        else:
-            choice = match_payload(manifest, vbios, offset, idx)
-            if choice is None:
-                avail = sorted("%s %s (+%d)" % (k[0], k[2], k[1]) for k in manifest)
-                raise UndervoltError(
-                    "no payload for GPU%d VBIOS %s requested offset +%d.\n"
-                    "Available manifest entries: %s\n"
-                    "Use --gpu0-offset/--gpu1-offset or --gpu0-payload/--gpu1-payload, "
-                    "or generate a payload for your own VBIOS (docs/TECHNICAL.md)."
-                    % (idx, vbios, offset, "; ".join(avail)))
-            fname, sha, size = choice
-            rel = Path(fname)
-            if not fname or rel.is_absolute() or ".." in rel.parts:
-                raise UndervoltError("invalid manifest payload path: %r" % fname)
-            src = (Path(pdir) / rel).resolve()
-            if not src.is_file():
-                raise UndervoltError("manifest payload missing: %s" % src)
-            actual_size = src.stat().st_size
-            if size and actual_size != size:
-                raise UndervoltError("size mismatch for %s (got %d, expected %d)" % (src, actual_size, size))
-            got_sha = hash_file(str(src))
-            if sha and got_sha != sha:
-                raise UndervoltError("SHA256 mismatch for %s (got %s, expected %s)" % (src, got_sha, sha))
+        offset = gpu0_offset if idx == 0 else gpu1_offset
+        explicit = explicit_args.get(idx, "")
+        if not explicit:
+            raise UndervoltError(
+                "no payload for GPU%d VBIOS %s requested offset +%d.\n"
+                "UnderVolta does not ship prebuilt binary payloads and never copies prebuilt .bin files.\n"
+                "Generate one from YOUR OWN vBIOS dump:\n"
+                "  python3 tools/build_vfe_payload.py --dump <your_full_vbios_dump.rom> "
+                "--vbios %s --offset %d --output gpu%d_vfe_plus%d.bin\n"
+                "then pass it with --gpu%d-payload FILE or --gpu%d-dump FILE "
+                "(or place the dump at %s).\n"
+                "Use --gpu0-offset/--gpu1-offset only with your own generated payload for that exact offset."
+                % (idx, vbios, offset, vbios, offset, idx, offset, idx, idx,
+                   DUMP_AUTODETECT_FMT % idx))
+        src = Path(explicit).expanduser().resolve()
+        if not src.is_file():
+            raise UndervoltError("explicit payload for GPU%d not found: %s" % (idx, src))
+        if src.stat().st_size <= 0:
+            raise UndervoltError("explicit payload for GPU%d is empty: %s" % (idx, src))
         dest_name = src.name
         if not dest_name.startswith("gpu%d_" % idx):
             dest_name = "gpu%d_%s" % (idx, dest_name)
         plan.append({
             "idx": idx, "bdf": bdf, "vbios": vbios, "offset": int(offset),
-            "src": str(src), "dest_name": dest_name, "sha": sha, "size": size,
-            "explicit": bool(explicit),
+            "src": str(src), "dest_name": dest_name, "sha": None, "size": None,
+            "explicit": True,
         })
     return plan
+
+
+def find_payload_builder():
+    """Locate tools/build_vfe_payload.py (repo checkout or installed copy)."""
+    override = os.environ.get(PAYLOAD_BUILDER_ENV, "").strip()
+    candidates = []
+    if override:
+        candidates.append(Path(override))
+    here = Path(__file__).resolve()
+    candidates.extend([
+        here.parent.parent / "tools" / PAYLOAD_BUILDER_NAME,
+        here.parent / "tools" / PAYLOAD_BUILDER_NAME,
+        here.parent.parent / "share" / "bee-undervolt" / PAYLOAD_BUILDER_NAME,
+        PAYLOAD_BUILDER_INSTALLED,
+    ])
+    for p in candidates:
+        if p.is_file():
+            return p.resolve()
+    return None
+
+
+def build_payloads_from_dumps(gpus, dumps, offsets, out_dir, builder_path=None):
+    """Generate payloads for GPUs in `dumps` (idx -> dump path) using the user's own dumps.
+
+    Returns {idx: output_path}. No root/system changes; writes only into out_dir.
+    """
+    if not dumps:
+        return {}
+    builder = Path(builder_path) if builder_path else find_payload_builder()
+    if builder is None or not builder.is_file():
+        raise UndervoltError(
+            "payload generator %s not found (looked in the repo tools/ directory and %s); "
+            "install.sh installs it to %s" % (PAYLOAD_BUILDER_NAME, PAYLOAD_BUILDER_INSTALLED,
+                                              PAYLOAD_BUILDER_INSTALLED))
+    by_idx = {int(g["index"]): g for g in gpus}
+    out_root = Path(out_dir)
+    result = {}
+    for idx in sorted(dumps):
+        dump = Path(str(dumps[idx])).expanduser().resolve()
+        g = by_idx.get(idx)
+        if g is None:
+            raise UndervoltError("dump supplied for GPU%d but that GPU was not detected" % idx)
+        if not dump.is_file():
+            raise UndervoltError("vBIOS dump for GPU%d not found: %s" % (idx, dump))
+        offset = int(offsets[idx])
+        vbios = str(g.get("vbios_version", ""))
+        out_file = out_root / ("gpu%d_vfe_plus%d.bin" % (idx, offset))
+        cmd = [sys.executable, str(builder), "--dump", str(dump), "--vbios", vbios,
+               "--offset", str(offset), "--output", str(out_file)]
+        p = run(cmd, timeout=120)
+        if p.returncode != 0:
+            detail = (p.stderr or p.stdout or "").strip()
+            raise UndervoltError(
+                "payload generation from GPU%d dump %s failed (rc=%s): %s"
+                % (idx, dump, p.returncode, detail[-800:]))
+        if not out_file.is_file() or out_file.stat().st_size <= 0:
+            raise UndervoltError("payload generator produced no output for GPU%d: %s" % (idx, out_file))
+        result[idx] = out_file
+    return result
 
 
 def render_conf(conf_lines, gpu_count, timestamp=None):
@@ -378,19 +440,74 @@ def cmd_autoconfig(args):
     if not gpus:
         sys.exit("autoconfig: no GPUs visible")
     try:
+        ordered = sorted(gpus, key=lambda x: int(x["index"]))
+    except (KeyError, ValueError):
+        sys.exit("autoconfig: GPU list has invalid index values")
+    manifest = {}
+    try:
         manifest = parse_manifest((pdir / "manifest.tsv").read_text())
     except OSError:
-        sys.exit("autoconfig: missing %s/manifest.tsv" % pdir)
-    if not manifest:
-        sys.exit("autoconfig: %s/manifest.tsv has no valid entries" % pdir)
+        manifest = {}
     try:
-        plan = plan_payloads(gpus, manifest, pdir,
-                             args.gpu0_offset, args.gpu1_offset,
-                             args.gpu0_payload, args.gpu1_payload)
+        offsets = {}
+        for g in ordered:
+            idx = int(g["index"])
+            offsets[idx] = args.gpu0_offset if idx == 0 else args.gpu1_offset
+        validate_offset("--gpu0-offset", args.gpu0_offset)
+        validate_offset("--gpu1-offset", args.gpu1_offset)
+    except (KeyError, ValueError) as e:
+        sys.exit("autoconfig: invalid GPU index/offset: %s" % e)
     except UndervoltError as e:
         sys.exit("autoconfig: %s" % e)
+    explicit = {}
+    dumps = {}
+    for g in ordered:
+        idx = int(g["index"])
+        pay = getattr(args, "gpu%d_payload" % idx, "") or ""
+        explicit[idx] = pay
+        dump_arg = getattr(args, "gpu%d_dump" % idx, "") or ""
+        if pay and dump_arg:
+            sys.exit("autoconfig: use either --gpu%d-payload or --gpu%d-dump, not both" % (idx, idx))
+        if not pay:
+            if dump_arg:
+                dumps[idx] = dump_arg
+            else:
+                auto_dump = Path(DUMP_AUTODETECT_FMT % idx)
+                if auto_dump.is_file():
+                    dumps[idx] = str(auto_dump)
+    warning = ("autoconfig: note: matching a vBIOS version does NOT guarantee the same safe offset "
+               "on every card (silicon variation). Start low (+%d GPU%d / +%d GPU%d), run verify + "
+               "stress, and raise only after clean runs." % (
+                   DEFAULT_GPU0_OFFSET, 0, DEFAULT_GPU1_OFFSET, 1))
+    tmp_dir = None
+    try:
+        if dumps:
+            tmp_dir = tempfile.mkdtemp(prefix="bee-undervolt-payload-")
+            generated = build_payloads_from_dumps(gpus, dumps, offsets, tmp_dir)
+            for idx, path in generated.items():
+                explicit[idx] = str(path)
+                print("autoconfig: generated GPU%d payload from user dump %s (+%d) -> %s"
+                      % (idx, dumps[idx], offsets[idx], path))
+        plan = plan_payloads(gpus, manifest, pdir,
+                             args.gpu0_offset, args.gpu1_offset,
+                             explicit.get(0, ""), explicit.get(1, ""),
+                             explicit.get(2, ""), explicit.get(3, ""))
+    except UndervoltError as e:
+        if tmp_dir:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        sys.exit("autoconfig: %s" % e)
+    except Exception:
+        if tmp_dir:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+    print(warning)
     etc = Path("/etc/v100")
-    etc.mkdir(parents=True, exist_ok=True)
+    try:
+        etc.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        if tmp_dir:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        sys.exit("autoconfig: cannot create %s: %s" % (etc, e))
     template = Path(args.conf_template)
     try:
         conf_lines = parse_conf_template(template.read_text())
@@ -415,6 +532,9 @@ def cmd_autoconfig(args):
             conf_lines["GPU%d_PAYLOAD" % p["idx"]] = str(dest)
     except (OSError, UndervoltError) as e:
         sys.exit("autoconfig: failed to install payloads (%s); %s not modified" % (e, CONF))
+    finally:
+        if tmp_dir:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
     text = render_conf(conf_lines, len(plan), utc_stamp())
     try:
         write_atomic(CONF, text)
@@ -427,7 +547,7 @@ def cmd_autoconfig(args):
 
 def cmd_status(args):
     cfg = load_conf()
-    print("== BeeUndervolt-V100 status ==")
+    print("== UnderVolta status ==")
     if not cfg:
         print("config: missing (%s)" % CONF)
     else:
@@ -930,16 +1050,54 @@ def cmd_uninstall(args):
     return 0
 
 
-def main():
-    ap = argparse.ArgumentParser(prog="bee-undervolt", description="BeeUndervolt-V100 manager")
+def cmd_persist(args):
+    need_root()
+    cfg = require_conf()
+    for k, v in sorted(cfg.items()):
+        if k.endswith("_PAYLOAD") and v and not Path(v).is_file():
+            print("persist: configured payload missing for %s: %s" % (k, v))
+            return 2
+    p = run(["systemctl", "daemon-reload"], timeout=20)
+    if p.returncode != 0:
+        print("persist: warning: systemctl daemon-reload failed: %s" % (p.stderr or p.stdout).strip())
+    failed = []
+    for u in PERSIST_UNITS:
+        p = run(["systemctl", "enable", u], timeout=20)
+        if p.returncode != 0:
+            failed.append("enable %s failed: %s" % (u, (p.stderr or p.stdout).strip()))
+    print("boot unit status:")
+    for u in PERSIST_UNITS:
+        p = run(["systemctl", "is-enabled", u], timeout=5)
+        lines = (p.stdout or "").strip().splitlines()
+        state = lines[0].strip() if lines else (p.stderr or "").strip()
+        ok = p.returncode == 0 and state == "enabled"
+        print("  %-32s %s" % (u, state if state else ("enabled" if ok else "unknown")))
+        if not ok:
+            failed.append("%s is not enabled (%s)" % (u, state or "rc=%s" % p.returncode))
+    if failed:
+        print("persist FAILED: " + "; ".join(failed))
+        return 2
+    print("persist OK: boot units enabled. On reboot the RAM-only vBIOS override applies from %s." % CONF)
+    print("If verify or stress failures appear, run 'sudo bee-undervolt uninstall --yes' and reboot to restore stock.")
+    return 0
+
+
+def build_parser():
+    ap = argparse.ArgumentParser(prog="bee-undervolt", description="UnderVolta manager (bee-undervolt CLI)")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    pa2 = sub.add_parser("autoconfig", help="detect GPUs, match payloads, write /etc/v100/undervolt.conf")
+    pa2 = sub.add_parser("autoconfig",
+                         help="detect GPUs, use your own payload/dump, write /etc/v100/undervolt.conf")
     pa2.add_argument("--payload-dir", default="/etc/v100/bee-undervolt/payloads")
     pa2.add_argument("--conf-template", default="/etc/v100/undervolt.conf.example")
-    pa2.add_argument("--gpu0-offset", type=int, default=200)
-    pa2.add_argument("--gpu1-offset", type=int, default=300)
-    pa2.add_argument("--gpu0-payload", default="")
-    pa2.add_argument("--gpu1-payload", default="")
+    pa2.add_argument("--gpu0-offset", type=int, default=DEFAULT_GPU0_OFFSET,
+                     help="GPU0 VFE curve offset (default conservative +%d)" % DEFAULT_GPU0_OFFSET)
+    pa2.add_argument("--gpu1-offset", type=int, default=DEFAULT_GPU1_OFFSET,
+                     help="GPU1+ VFE curve offset (default conservative +%d)" % DEFAULT_GPU1_OFFSET)
+    for i in range(4):
+        pa2.add_argument("--gpu%d-payload" % i, default="",
+                         help="explicit payload for GPU%d (generated from YOUR OWN vBIOS dump)" % i)
+        pa2.add_argument("--gpu%d-dump" % i, default="",
+                         help="your own full vBIOS dump for GPU%d; payload is generated locally" % i)
     pa2.set_defaults(func=cmd_autoconfig)
     sub.add_parser("status", help="show GPU, payload, power, ECC, service and guard state").set_defaults(func=cmd_status)
     pv = sub.add_parser("verify", help="deterministic TC/FP64/HBM hash verification vs stock reference")
@@ -954,11 +1112,16 @@ def main():
     pa = sub.add_parser("apply", help="apply payload now via RAM registry injection")
     pa.add_argument("--force", action="store_true")
     pa.set_defaults(func=cmd_apply)
+    sub.add_parser("persist", help="enable the 4 boot units after a successful try-before-boot install").set_defaults(func=cmd_persist)
     sub.add_parser("emergency-clear", help="clear guard emergency lock + restore power cap").set_defaults(func=cmd_emergency_clear)
     pu = sub.add_parser("uninstall", help="disable boot injection/guard services")
     pu.add_argument("--yes", action="store_true")
     pu.set_defaults(func=cmd_uninstall)
-    args = ap.parse_args()
+    return ap
+
+
+def main():
+    args = build_parser().parse_args()
     rc = args.func(args)
     sys.exit(rc if isinstance(rc, int) else 0)
 

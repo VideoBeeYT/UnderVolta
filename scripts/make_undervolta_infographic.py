@@ -84,8 +84,8 @@ d.line([(sc(60), sc(186)), (sc(W - 60), sc(186))], fill=BORDER, width=sc(2))
 
 # ---------- metric cards ----------
 cards = [
-    ("GPU0 POWER", "-22.1%", "113 W -> 88 W   (+300 VFE)", BLUE),
-    ("GPU1 POWER", "-20.2%", "114 W -> 91-92 W   (+300 VFE)", GREEN),
+    ("GPU0 POWER", "-22.1%", "113 W -> 88 W (+300, our rig)", BLUE),
+    ("GPU1 POWER", "-20.2%", "114 W -> 91-92 W (+300, our rig)", GREEN),
     ("FLASH WRITES", "0", "RAM registry override only", AMBER),
     ("HASH MATCH", "100%", "FFMA + MMA identical to stock", (167, 139, 250)),
 ]
@@ -102,7 +102,8 @@ for i, (label, metric, sub, col) in enumerate(cards):
 px, py, pw, ph = 60, 382, 930, 438
 rrect(px, py, pw, ph, fill=CARD, outline=BORDER, r=20)
 text(px + 28, py + 22, "Power vs VFE curve offset", F_H2, TEXT)
-text(px + 28, py + 62, "Stock 1380 MHz / HBM 877 MHz; 8 s stress samples", F_SMALL, MUTED)
+text(px + 28, py + 62, "Our 2 cards: SM 1380 MHz locked, HBM 877 MHz, 200 W cap, 85% fans", F_SMALL, MUTED)
+text(px + 28, py + 88, "Start at +20 / +35; +200 / +300 are our two cards only - results vary", F_AXIS, AMBER)
 # legend
 lx = px + 618
 d.line([(sc(lx), sc(py + 31)), (sc(lx + 28), sc(py + 31))], fill=BLUE, width=sc(3))
@@ -171,10 +172,10 @@ rx, ry, rw, rh = 1018, 382, 522, 214
 rrect(rx, ry, rw, rh, fill=CARD, outline=BORDER, r=20)
 text(rx + 24, ry + 18, "How it works", F_H2, TEXT)
 steps = [
-    ("1", "Match payload to your exact vBIOS version"),
+    ("1", "Dump your vBIOS, build payload for it"),
     ("2", "Inject into RAM registry before adapters open"),
     ("3", "VFE curve shifts up: lower voltage at 1380 MHz"),
-    ("4", "Reboot or unload driver -> stock restored"),
+    ("4", "Reboot restores stock; persist when proven"),
 ]
 for i, (n, desc) in enumerate(steps):
     yy = ry + 66 + i * 34
@@ -185,7 +186,7 @@ for i, (n, desc) in enumerate(steps):
 # ---------- right column: boot guard ----------
 gy = 614
 rrect(rx, gy, rw, 206, fill=CARD, outline=BORDER, r=20)
-text(rx + 24, gy + 18, "Permanent boot guard + stress", F_H2, TEXT)
+text(rx + 24, gy + 18, "Boot guard + opt-in persistence", F_H2, TEXT)
 items = [
     ("100 ms", "ECC / retired-page watcher"),
     ("2 s", "temp, power, Xid telemetry"),
@@ -208,7 +209,7 @@ rrect(60, by, W - 120, 92, fill=(15, 29, 50), outline=BORDER, r=18)
 bottoms = [
     ("TESTED", "2x V100-PCIE-16GB", BLUE),
     ("STOCK MEMORY", "HBM 877 MHz untouched", GREEN),
-    ("SAFETY", "200 W cap / ECC on / fans 85%", AMBER),
+    ("SAFETY", "200 W cap / ECC / 85% fans", AMBER),
     ("VERIFY", "TC + FP64 + HBM integrity hashes", (167, 139, 250)),
 ]
 for i, (lab, desc, col) in enumerate(bottoms):
@@ -216,7 +217,7 @@ for i, (lab, desc, col) in enumerate(bottoms):
     text(x, by + 18, lab, F_TINY, col)
     text(x, by + 42, desc, F_BODY, TEXT)
 
-text(60, 954, "github.com/VideoBeeYT/UnderVolta  |  Part of the upcoming BeeFast ecosystem", F_SMALL, MUTED)
+text(60, 954, "github.com/VideoBeeYT/UnderVolta  |  No shipped firmware  |  BeeFast ecosystem", F_SMALL, MUTED)
 text(W - 60, 954, "RAM-only  |  No SPI flash writes  |  Reboot restores stock", F_SMALL, MUTED, anchor="ra")
 
 out = Path(__file__).resolve().parent.parent / "assets" / "undervolta.png"

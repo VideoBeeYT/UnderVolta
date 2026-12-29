@@ -98,10 +98,23 @@ def _find_fan_path(cfg=None):
         return Path("/nonexistent-fan")
     if val.lower() != "auto":
         return Path(val)
-    # Fintek f71882fg platform device (pwm1 hwmon attribute).
+    # Only auto-detect the Fintek F71889A/F71882 controller (f71882fg).
+    # V100 cards have no onboard fans; other motherboards must use FAN_PATH
+    # explicitly (or discovery) and otherwise skip fan control cleanly.
     for cand in sorted(Path("/sys/devices/platform").glob("f71882fg.*")):
         if (cand / "pwm1").exists():
             return cand
+    try:
+        hwmons = sorted(Path("/sys/class/hwmon").glob("hwmon*"))
+    except OSError:
+        hwmons = []
+    for hw in hwmons:
+        try:
+            name = (hw / "name").read_text(errors="replace").strip().lower()
+        except OSError:
+            continue
+        if name.startswith("f71882fg") and (hw / "pwm1").exists():
+            return hw
     return Path("/nonexistent-fan")
 
 
@@ -200,8 +213,34 @@ def run(args, timeout=3.0):
                                stderr=((err or "") + " [timeout %.1fs]" % timeout).strip())
 
 
-def _fan_channels():
-    return max(1, min(16, _cfg_int("FAN_CHANNELS", 3)))
+def _fan_channel_list(cfg=None):
+    """PWM channels to control: explicit FAN_PWM_CHANNELS list or 1..FAN_CHANNELS."""
+    cfg = _CFG if cfg is None else cfg
+    raw = str(cfg.get("FAN_PWM_CHANNELS", "") or "").strip()
+    if raw:
+        out = []
+        for part in raw.replace(";", ",").split(","):
+            try:
+                n = int(part.strip())
+            except Exception:
+                continue
+            if 1 <= n <= 16 and n not in out:
+                out.append(n)
+        if out:
+            return out
+    channels = max(1, min(16, _cfg_int("FAN_CHANNELS", 3)))
+    return list(range(1, channels + 1))
+
+
+def _fan_status():
+    if FAN.exists():
+        return "path=%s" % FAN
+    val = str(_CFG.get("FAN_PATH", "auto") or "auto").strip()
+    if val.lower() in FAN_SKIP_VALUES:
+        return "skipped (FAN_PATH=%s)" % val
+    if val.lower() == "auto":
+        return "skipped (no Fintek F71889A f71882fg controller found; V100 has no onboard fans)"
+    return "skipped (FAN_PATH=%s not found)" % val
 
 
 def fan_set(duty, tag):
@@ -212,7 +251,7 @@ def fan_set(duty, tag):
     except Exception:
         duty = 217
     changed = False
-    for i in range(1, _fan_channels() + 1):
+    for i in _fan_channel_list():
         pwm = FAN / ("pwm%d" % i)
         en = FAN / ("pwm%d_enable" % i)
         try:
@@ -240,15 +279,22 @@ def fan_normal():
 
 
 def fan_report():
+    if not FAN.exists():
+        return _fan_status()
     out = []
-    for i in range(1, _fan_channels() + 1):
+    for i in _fan_channel_list():
         try:
             out.append("fan%d=%s rpm (pwm=%s en=%s)" % (
                 i, (FAN / ("fan%d_input" % i)).read_text().strip(),
                 (FAN / ("pwm%d" % i)).read_text().strip(),
                 (FAN / ("pwm%d_enable" % i)).read_text().strip()))
         except OSError:
-            out.append("fan%d=n/a" % i)
+            try:
+                out.append("pwm%d=%s en=%s (no tach)" % (
+                    i, (FAN / ("pwm%d" % i)).read_text().strip(),
+                    (FAN / ("pwm%d_enable" % i)).read_text().strip()))
+            except OSError:
+                out.append("pwm%d=n/a" % i)
     return ", ".join(out)
 
 
@@ -763,8 +809,9 @@ def main():
                  TEMP_CRIT, POWER_CRIT, TEMP_RECOVER, RECOVER_SECS))
         print("temp shutdown: gpu>=%d C mem>=%d C | ecc_enforce=%s | sm_clock_lock=%r"
               % (TEMP_SHUTDOWN, MEM_TEMP_SHUTDOWN, ECC_ENFORCE, LOCK_SM_CLOCK))
-        print("fan: path=%s duty=%d/255 channels=%d | poll=%ds fast_ecc=%dms"
-              % (FAN, FAN_DUTY, _fan_channels(), POLL, ECC_FAST_MS))
+        print("fan: %s duty=%d/255 channels=%s | poll=%ds fast_ecc=%dms"
+              % (_fan_status(), FAN_DUTY, ",".join(str(c) for c in _fan_channel_list()),
+                 POLL, ECC_FAST_MS))
         print("smi: %s | state=%s | log=%s" % (SMI, STATE_DIR, LOG))
         print("%6s %8s %10s" % ("temp", "limit", "action"))
         limit = POWER_MAX

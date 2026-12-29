@@ -1,4 +1,4 @@
-// BeeUndervolt-V100 hard GPU stress + deterministic verify tool.
+// UnderVolta hard GPU stress + deterministic verify tool.
 // Build: nvcc -O3 -arch=sm_70 -o bee_gpu_stress bee_gpu_stress.cu
 //
 // Modes:

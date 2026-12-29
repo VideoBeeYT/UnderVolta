@@ -28,6 +28,7 @@ INJECTOR = SCRIPTS / "v100-vfe-undervolt.sh"
 FANMAX = SCRIPTS / "v100-fan-max.sh"
 CONF_EX = SCRIPTS / "undervolt.conf.example"
 INSTALL = ROOT / "install.sh"
+MANIFEST = ROOT / "payloads" / "manifest.tsv"
 UNITS = [
     SCRIPTS / "v100-vfe-undervolt.service",
     SCRIPTS / "systemd" / "v100-dual-protection.service",
@@ -36,7 +37,7 @@ UNITS = [
     SCRIPTS / "systemd" / "v100-deadman.timer",
 ]
 OWNED_TEXT = [
-    GUARD, DEADMAN, INJECTOR, FANMAX, CONF_EX, INSTALL,
+    GUARD, DEADMAN, INJECTOR, FANMAX, CONF_EX, INSTALL, MANIFEST,
 ] + UNITS + [Path(__file__).resolve()]
 
 failures = []
@@ -92,6 +93,8 @@ def test_guard_units(tmp):
         "ECC_ENFORCE=no\n"
         "GPU_NAME_MATCH='Tesla V100'\n"
         "GPU_COUNT=0\n"
+        "FAN_CHANNELS=3\n"
+        "FAN_PWM_CHANNELS=2,4,2,99\n"
         "STOP_UNITS=\n"
         "NVIDIA_SMI=/nonexistent/nvidia-smi\n")
     state = tmp / "state"
@@ -109,6 +112,35 @@ def test_guard_units(tmp):
     check("guard config SMI", g.SMI == "/nonexistent/nvidia-smi", g.SMI)
     check("guard _conf_value unquoted comment", g._conf_value(" 217   # 85% ") == "217")
     check("guard _conf_value quote hash", g._conf_value('"/path/#x"') == "/path/#x")
+    check("guard FAN_PWM_CHANNELS parsed/deduped/bounded", g._fan_channel_list() == [2, 4], repr(g._fan_channel_list()))
+    check("guard skip fan status", "skipped" in g._fan_status() and "FAN_PATH=none" in g._fan_status(), g._fan_status())
+    check("guard fan_report skipped text", "skipped" in g.fan_report(), g.fan_report())
+    check("guard explicit manual fan path honored", g._find_fan_path({"FAN_PATH": str(tmp)}) == tmp)
+    check("guard FAN_PATH=skip honored", g._find_fan_path({"FAN_PATH": "skip"}) == Path("/nonexistent-fan"))
+    check("guard FAN_PATH=none honored", g._find_fan_path({"FAN_PATH": "none"}) == Path("/nonexistent-fan"))
+    fak_fan = tmp / "fakefan"
+    fak_fan.mkdir()
+    (fak_fan / "pwm1").write_text("50\n")
+    (fak_fan / "pwm2_enable").write_text("0\n")
+    (fak_fan / "pwm2").write_text("50\n")
+    (fak_fan / "fan2_input").write_text("1000\n")
+    (fak_fan / "pwm4_enable").write_text("0\n")
+    (fak_fan / "pwm4").write_text("50\n")
+    old_fan = g.FAN
+    g.FAN = fak_fan
+    g.fan_set(217, "test")
+    check("guard fan_set writes selected FAN_PWM_CHANNELS only",
+          (fak_fan / "pwm2").read_text().strip() == "217"
+          and (fak_fan / "pwm4").read_text().strip() == "217"
+          and (fak_fan / "pwm1").read_text().strip() == "50",
+          (fak_fan / "pwm1").read_text())
+    check("guard fan_set sets manual mode", (fak_fan / "pwm2_enable").read_text().strip() == "1"
+          and (fak_fan / "pwm4_enable").read_text().strip() == "1")
+    check("guard fan_report uses configured channels + no tach fallback",
+          "fan2=1000" in g.fan_report() and "pwm4=217" in g.fan_report(), g.fan_report())
+    g.fan_set(999, "clamp")
+    check("guard fan_set clamps duty to 255", (fak_fan / "pwm2").read_text().strip() == "255")
+    g.FAN = old_fan
 
     bdf_cases = {
         "0000:02:00.0": "0000:02:00.0",
@@ -249,6 +281,7 @@ def test_guard_units(tmp):
     check("conf example POWER_CAP_W", g2.POWER_MAX == 200, repr(g2.POWER_MAX))
     check("conf example FAN_PATH auto", g2._CFG.get("FAN_PATH") == "auto", repr(g2._CFG.get("FAN_PATH")))
     check("conf example GPU_COUNT int 0", g2._cfg_int("GPU_COUNT", -1) == 0)
+    check("conf example FAN_PWM_CHANNELS 1,2,3", g2._fan_channel_list() == [1, 2, 3], repr(g2._fan_channel_list()))
     check("conf example STOP_UNITS 3", len(g2.STOP_UNITS) == 3, repr(g2.STOP_UNITS))
     check("conf example NVIDIA_SMI", g2.SMI == "nvidia-smi", repr(g2.SMI))
 
@@ -271,23 +304,42 @@ def test_install_preflight_contract(tmp):
     check("install preflight can import bee-undervolt planner", True)
     pdir = ROOT / "payloads"
     manifest = bu.parse_manifest((pdir / "manifest.tsv").read_text())
+    check("manifest.tsv parses metadata/hashes rows", len(manifest) >= 3, repr(len(manifest)))
+    check("no shipped .bin payloads in payloads/", not list(pdir.glob("*.bin")),
+          repr([p.name for p in pdir.glob("*.bin")]))
+    check("manifest metadata hash kept for 88.00.8D +200",
+          manifest.get(("88.00.8D.00.08", 200, "0"), ("", "", 0))[1].startswith("ecde3955"))
     gpus = [
         {"index": "0", "name": "Tesla V100-PCIE-16GB", "vbios_version": "88.00.8D.00.08",
          "pci.bus_id": "00000000:02:00.0", "uuid": "GPU-aaa"},
         {"index": "1", "name": "Tesla V100-PCIE-16GB", "vbios_version": "88.00.4F.00.04",
          "pci.bus_id": "00000000:03:00.0", "uuid": "GPU-bbb"},
     ]
+    # Without shipped .bin files a manifest match fails closed (no payload on disk).
     try:
-        plan = bu.plan_payloads(gpus, manifest, pdir, 200, 300)
+        bu.plan_payloads(gpus, manifest, pdir, 200, 300)
+        check("manifest match without .bin fails closed", False, "no exception")
+    except bu.UndervoltError as err:
+        check("manifest match without .bin fails closed",
+              "manifest payload missing" in str(err) or "no payload" in str(err)
+              or "not present" in str(err) or "does not ship" in str(err), str(err))
+    # Explicit locally-generated payloads work per-card with mixed vBIOS.
+    pay0 = tmp / "gpu0_vfe_plus200.bin"
+    pay1 = tmp / "gpu1_vfe_plus300.bin"
+    pay0.write_bytes(b"A" * 4096)
+    pay1.write_bytes(b"B" * 8192)
+    try:
+        plan = bu.plan_payloads(gpus, manifest, pdir, 200, 300,
+                                gpu0_payload=str(pay0), gpu1_payload=str(pay1))
         names = [Path(p["src"]).name for p in plan]
-        check("preflight mixed vBIOS matches per GPU",
-              names == ["gpu0_vfe_plus200.bin", "gpu1_vfe_plus300.bin"], repr(names))
+        check("preflight mixed vBIOS explicit payloads per GPU",
+              names == ["gpu0_vfe_plus200.bin", "gpu1_vfe_plus300.bin"] and all(p["explicit"] for p in plan), repr(names))
         check("preflight normalizes BDFs", [p["bdf"] for p in plan] == ["0000:02:00.0", "0000:03:00.0"])
     except Exception as err:
-        check("preflight mixed vBIOS matches per GPU", False, str(err))
+        check("preflight mixed vBIOS explicit payloads per GPU", False, str(err))
     bad = [dict(gpus[0], vbios_version="99.99.99.99")]
     try:
-        bu.plan_payloads(bad, manifest, pdir, 200, 300)
+        bu.plan_payloads(bad, manifest, pdir, 20, 35)
         check("preflight unknown vBIOS fails closed", False, "no exception")
     except bu.UndervoltError as err:
         check("preflight unknown vBIOS fails closed",
@@ -295,16 +347,51 @@ def test_install_preflight_contract(tmp):
     custom = tmp / "custom_payload.bin"
     custom.write_bytes(b"X" * 4096)
     try:
-        plan = bu.plan_payloads(bad, manifest, pdir, 200, 300, gpu0_payload=str(custom))
+        plan = bu.plan_payloads(bad, manifest, pdir, 20, 35, gpu0_payload=str(custom))
         check("preflight explicit payload allows unknown vBIOS",
               len(plan) == 1 and plan[0]["explicit"] and Path(plan[0]["src"]) == custom.resolve())
     except Exception as err:
         check("preflight explicit payload allows unknown vBIOS", False, str(err))
     try:
-        bu.plan_payloads(gpus, manifest, pdir, 0, 300)
+        bu.plan_payloads(gpus, manifest, pdir, 0, 300, gpu0_payload=str(pay0), gpu1_payload=str(pay1))
         check("preflight rejects non-positive offset", False, "no exception")
     except bu.UndervoltError as err:
         check("preflight rejects non-positive offset", "positive" in str(err), str(err))
+    # Optional generator integration test when local vBIOS backups are available
+    # (never required in repo; generator is owned by stress-cli agent).
+    gen = ROOT / "tools" / "build_vfe_payload.py"
+    dump_candidates = (ROOT.parent / "v100-offline", ROOT.parent.parent / "v100-offline")
+    dump_dir = next((d for d in dump_candidates
+                     if (d / "gpu0_vbios_backup.rom").is_file()
+                     and (d / "gpu1_vbios_backup.rom").is_file()), None)
+    if gen.is_file() and dump_dir is not None:
+        d0 = dump_dir / "gpu0_vbios_backup.rom"
+        d1 = dump_dir / "gpu1_vbios_backup.rom"
+        import hashlib
+        def gen_payload(dump, vbios, offset, out):
+            return subprocess.run([sys.executable, str(gen), "--dump", str(dump),
+                                   "--vbios", vbios, "--offset", str(offset),
+                                   "--output", str(out)], capture_output=True, text=True)
+        o0 = tmp / "gen0_200.bin"
+        o1 = tmp / "gen1_300.bin"
+        o20 = tmp / "gen0_20.bin"
+        r0 = gen_payload(d0, "88.00.8D.00.08", 200, o0)
+        r1 = gen_payload(d1, "88.00.4F.00.04", 300, o1)
+        r20 = gen_payload(d0, "88.00.8D.00.08", 20, o20)
+        check("generator builds +200 payload matching manifest hash",
+              r0.returncode == 0 and hashlib.sha256(o0.read_bytes()).hexdigest()
+              == "ecde395525fd5ec3205f0f239304bdb4b238265ba6599db4c91f9443f5a11f95", r0.stderr)
+        check("generator builds +300 payload matching manifest hash",
+              r1.returncode == 0 and hashlib.sha256(o1.read_bytes()).hexdigest()
+              == "259b65ec9ddee3f833b5ae9c950706a82930df12540e2d075657fcc0bef0e2b0", r1.stderr)
+        check("generator builds conservative +20 payload from own dump",
+              r20.returncode == 0 and o20.stat().st_size == o0.stat().st_size)
+        bad_out = tmp / "gen_bad.bin"
+        rb = gen_payload(d0, "88.00.4F.00.04", 200, bad_out)
+        check("generator refuses wrong vBIOS mismatch",
+              rb.returncode != 0 and not bad_out.exists(), rb.stderr[:200])
+    else:
+        print("SKIP: local v100 backup dumps/generator not present; generator integration skipped")
 
 
 def test_deadman(tmp):
@@ -396,13 +483,41 @@ def test_units_and_install_text():
     inst = INSTALL.read_text()
     for token in ("--gpu0-offset", "--gpu1-offset", "--stress-seconds", "--no-apply",
                   "--uninstall", "--gpu0-payload", "--gpu1-payload", "--force",
+                  "--gpu0-dump", "--gpu1-dump", "--gpu2-dump", "--gpu3-dump",
+                  "--gpu2-payload", "--gpu3-payload", "--persist", "--fan-discover",
                   "v100-fan-max.sh"):
         check("install.sh handles %s" % token, token in inst)
+    check("install.sh conservative defaults +20/+35",
+          "GPU0_OFFSET=20\n" in inst and "GPU1_OFFSET=35\n" in inst
+          and "GPU0_OFFSET=200" not in inst and "GPU1_OFFSET=300" not in inst)
+    check("install.sh warns vBIOS match does not mean safe offset",
+          "matching vBIOS does NOT mean an offset is safe" in inst.lower()
+          or "matching vBIOS does NOT mean an offset is safe" in inst
+          or "A matching vBIOS does NOT mean an offset is safe" in inst)
+    check("install.sh try-before-boot default",
+          "TRY ONLY (current boot; reboot restores stock)" in inst
+          and "systemctl disable \"${BOOT_UNITS[@]}\"" in inst
+          and "TRY SUCCESSFUL - CURRENT BOOT ONLY (boot persistence DISABLED)" in inst)
+    check("install.sh persist enable only after verify/stress",
+          inst.index("# 6) Verify after apply") < inst.index("# 7) Only after success")
+          and inst.index("# 7) Only after success") < inst.index("systemctl enable \"${BOOT_UNITS[@]}\""))
+    check("install.sh rejects --no-apply --persist",
+          '[ "$APPLY_NOW" != 1 ] && [ "$PERSIST" = 1 ]' in inst)
     check("install.sh preflights vBIOS before installing anything",
           "preflight: checking each GPU vBIOS" in inst
           and inst.index("preflight: checking each GPU vBIOS") < inst.index("install -d /etc/v100"))
     check("install.sh preflight uses per-GPU manifest matching",
           "plan_payloads(gpus, manifest" in inst and "parse_manifest" in inst)
+    check("install.sh preflight invokes generator for dumps",
+          "build_vfe_payload.py" in inst and '"--dump"' in inst
+          and '"--vbios"' in inst and '"--output"' in inst)
+    check("install.sh preflight verifies generated payload against manifest hash",
+          "generated payload SHA256 mismatch" in inst and "sha256_file" in inst)
+    check("install.sh no longer copies shipped payload binaries",
+          'cp -f "$REPO_DIR"/payloads/*' not in inst
+          and "install -m 0644 \"$REPO_DIR/payloads/manifest.tsv\"" in inst)
+    check("install.sh fail-closed message when no payload",
+          "UnderVolta does not" in inst and "Never reuse another card's firmware payload" in inst)
     try:
         pre = inst.split("<<'PY'\n", 1)[1].split("\nPY\nthen", 1)[0]
         compile(pre, "install.sh:preflight", "exec")
@@ -411,10 +526,16 @@ def test_units_and_install_text():
         check("install.sh preflight Python compiles", False, str(err))
     usage_txt = inst.split("usage() {", 1)[1].split("cat <<'EOF'\n", 1)[1].split("\nEOF", 1)[0]
     check("install.sh usage has no leaked shell line", "set -euo" not in usage_txt and "Options:" in usage_txt)
+    check("install.sh usage documents no shipped binaries + conservative offsets",
+          "No modified NVIDIA firmware binaries are shipped" in usage_txt
+          and "+20 GPU0" in usage_txt and "+35 GPU1" in usage_txt
+          and "TRY" in usage_txt and "--persist" in usage_txt)
     # No hardcoded GPU UUIDs or specific BDF assumptions in runtime files.
+    import re as _re
+    uuid_re = _re.compile(r"\bGPU-[0-9a-fA-F]{8}-[0-9a-fA-F-]{8,}")
     for p in [GUARD, DEADMAN, INJECTOR, FANMAX, INSTALL] + UNITS:
         t = p.read_text()
-        bad_uuid = "GPU-" in t or "gpu-" in t
+        bad_uuid = bool(uuid_re.search(t))
         bad_bdf = any(x in t for x in ("0000:02:00.0", "0000:03:00.0"))
         check("%s has no hardcoded UUID/BDF assumption" % p.name, not bad_uuid and not bad_bdf,
               "uuid=%s bdf=%s" % (bad_uuid, bad_bdf))
@@ -487,9 +608,102 @@ def test_shell(bash, tmp):
           r.returncode == 1 and "non-negative" in r.stderr, r.stderr)
     r = subprocess.run([bash, str(INSTALL), "--bogus"], capture_output=True, text=True)
     check("install.sh unknown option fails", r.returncode == 1 and "unknown option" in r.stderr)
+    r = subprocess.run([bash, str(INSTALL), "--persist", "--no-apply"], capture_output=True, text=True)
+    check("install.sh rejects --no-apply --persist before side effects",
+          r.returncode == 1 and "cannot combine" in r.stderr, r.stderr)
+    r = subprocess.run([bash, str(INSTALL), "--gpu0-payload", "a.bin", "--gpu0-dump", "b.rom"],
+                       capture_output=True, text=True)
+    check("install.sh rejects payload+dump for same GPU",
+          r.returncode == 1 and "not both" in r.stderr, r.stderr)
+    r = subprocess.run([bash, str(INSTALL), "--gpu1-dump"], capture_output=True, text=True)
+    check("install.sh missing dump value fails cleanly",
+          r.returncode == 1 and "requires a value" in r.stderr, r.stderr)
+    r = subprocess.run([bash, str(INSTALL), "--help"], capture_output=True, text=True)
+    check("install.sh help documents try/persist/dumps/conservative offsets",
+          all(t in r.stdout for t in ("--gpu0-dump", "--gpu1-dump", "--persist", "--fan-discover",
+                                     "TRY-BEFORE-BOOT", "+20 GPU0", "+35 GPU1")))
     if hasattr(os, "geteuid") and os.geteuid() != 0:
         r = subprocess.run([bash, str(INSTALL), "--no-apply"], capture_output=True, text=True)
         check("install.sh requires root", r.returncode == 1 and "root" in r.stderr, r.stderr)
+
+    # fan discovery with a fake sysfs tree (no GPU/root needed)
+    fakeroot = tmp / "fakesys"
+    chip = fakeroot / "devices" / "platform" / "f71882fg.656"
+    chip.mkdir(parents=True)
+    for n, val in ((1, "128"), (2, "128")):
+        (chip / ("pwm%d" % n)).write_text(val + "\n")
+        (chip / ("pwm%d_enable" % n)).write_text("1\n")
+        (chip / ("fan%d_input" % n)).write_text("1500\n")
+    fconf = tmp / "fan.conf"
+    fconf.write_text("FAN_PATH=auto\nFAN_PWM=217\nFAN_CHANNELS=3\n")
+    fenv = dict(os.environ, BEE_UNDERVOLT_CONF=fconf.as_posix(),
+                V100_FAN_SYSFS_ROOT=fakeroot.as_posix(),
+                V100_FAN_SMI="/nonexistent/nvidia-smi",
+                V100_FAN_DISCOVER_TEST_SECS="0.05")
+    r = subprocess.run([bash, str(FANMAX), "--discover", "--dry-run"],
+                       capture_output=True, text=True, env=fenv)
+    check("fan discovery --dry-run rc 0", r.returncode == 0, r.stdout + r.stderr)
+    check("fan discovery finds platform f71882fg channels",
+          "pwm1" in r.stdout and "pwm2" in r.stdout and "selected mapping" in r.stdout, r.stdout)
+    check("fan discovery --dry-run does not change config",
+          fconf.read_text() == "FAN_PATH=auto\nFAN_PWM=217\nFAN_CHANNELS=3\n", fconf.read_text())
+    check("fan discovery restores original PWM after probe",
+          (chip / "pwm1").read_text().strip() == "128" and (chip / "pwm2").read_text().strip() == "128",
+          (chip / "pwm1").read_text())
+    r = subprocess.run([bash, str(FANMAX), "--discover", "--no-thermal"],
+                       capture_output=True, text=True, env=fenv)
+    check("fan discovery persists mapping rc 0", r.returncode == 0, r.stdout + r.stderr)
+    ftxt = fconf.read_text()
+    check("fan discovery writes FAN_PATH + FAN_PWM_CHANNELS",
+          "FAN_PATH=" in ftxt and "f71882fg.656" in ftxt and "FAN_PWM_CHANNELS=1,2" in ftxt, ftxt)
+    check("fan discovery applies and verifies configured duty",
+          "verified pwm1=217" in r.stdout and "verified pwm2=217" in r.stdout
+          and (chip / "pwm1").read_text().strip() == "217" and (chip / "pwm2").read_text().strip() == "217",
+          r.stdout + r.stderr)
+    check("fan discovery creates config backup", bool(list(tmp.glob("fan.conf.bak-fan-*"))))
+    # generic hwmon (non-f71882fg) is also discovered only when explicitly scanned by discovery
+    genroot = tmp / "gensys"
+    gchip = genroot / "class" / "hwmon" / "hwmon7"
+    gchip.mkdir(parents=True)
+    (gchip / "name").write_text("nct6775\n")
+    (gchip / "pwm1").write_text("100\n")
+    (gchip / "pwm1_enable").write_text("1\n")
+    (gchip / "fan1_input").write_text("900\n")
+    gconf = tmp / "gen.conf"
+    gconf.write_text("FAN_PATH=auto\nFAN_PWM=217\n")
+    genv = dict(os.environ, BEE_UNDERVOLT_CONF=gconf.as_posix(),
+                V100_FAN_SYSFS_ROOT=genroot.as_posix(),
+                V100_FAN_SMI="/nonexistent/nvidia-smi",
+                V100_FAN_DISCOVER_TEST_SECS="0.05")
+    r = subprocess.run([bash, str(FANMAX), "--discover", "--dry-run", "--no-thermal"],
+                       capture_output=True, text=True, env=genv)
+    check("fan discovery scans generic hwmon pwm", r.returncode == 0 and "pwm1" in r.stdout
+          and "hwmon7" in r.stdout, r.stdout + r.stderr)
+    # apply mode honors explicit manual path
+    mconf = tmp / "manual.conf"
+    mconf.write_text("FAN_PATH=%s\nFAN_PWM=200\nFAN_PWM_CHANNELS=2,1\n" % chip.as_posix())
+    r = subprocess.run([bash, str(FANMAX)], capture_output=True, text=True,
+                       env=dict(os.environ, BEE_UNDERVOLT_CONF=mconf.as_posix()))
+    check("fan-max apply manual path selected channels",
+          r.returncode == 0 and (chip / "pwm1").read_text().strip() == "200"
+          and (chip / "pwm2").read_text().strip() == "200", r.stdout + r.stderr)
+    # no controllable fan controller -> clean skip + persisted FAN_PATH=skip
+    emptyroot = tmp / "emptysys"
+    emptyroot.mkdir()
+    nconf = tmp / "none.conf"
+    nconf.write_text("FAN_PATH=auto\nFAN_PWM=217\n")
+    nenv = dict(os.environ, BEE_UNDERVOLT_CONF=nconf.as_posix(),
+                V100_FAN_SYSFS_ROOT=emptyroot.as_posix(),
+                V100_FAN_SMI="/nonexistent/nvidia-smi")
+    r = subprocess.run([bash, str(FANMAX), "--discover", "--dry-run"],
+                       capture_output=True, text=True, env=nenv)
+    check("fan discovery no controller skips cleanly",
+          r.returncode == 0 and "No controllable PWM fan channels found" in r.stdout
+          and "DRY-RUN: would persist FAN_PATH=skip" in r.stdout, r.stdout + r.stderr)
+    r = subprocess.run([bash, str(FANMAX), "--discover", "--no-thermal"],
+                       capture_output=True, text=True, env=nenv)
+    check("fan discovery no controller persists FAN_PATH=skip",
+          r.returncode == 0 and "FAN_PATH=skip" in nconf.read_text(), r.stdout + r.stderr + nconf.read_text())
 
 
 def main():

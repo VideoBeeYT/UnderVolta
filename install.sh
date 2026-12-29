@@ -1,46 +1,87 @@
 #!/usr/bin/env bash
-# UnderVolta one-command installer.
+# UnderVolta one-command installer (try-before-boot by default).
 #   sudo ./install.sh
-# Auto-detects V100 GPUs (1-4) + vBIOS versions, installs the RAM-only undervolt
-# boot service, the Linux boot guard + deadman, a runnable CLI, and a harder
-# GPU stress/verify binary. Verifies deterministic hashes before/after, applies
-# the undervolt now, stress-tests it, and rolls back on any failure. Reboot-safe.
+# Auto-detects 1-4 Tesla V100 GPUs + exact vBIOS versions, verifies a per-GPU
+# payload source (generated locally from YOUR vBIOS dump, or an explicit
+# payload; no firmware binaries are shipped), installs files, builds the
+# stress/verify binary (needs nvcc), starts the guard/deadman transiently,
+# records stock hashes, applies the RAM-only undervolt for THIS BOOT ONLY,
+# then verifies + hard-stress tests it. Boot persistence stays DISABLED until
+# you explicitly run with --persist (or `sudo bee-undervolt persist`) after a
+# successful test. A reboot restores stock firmware.
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-GPU0_OFFSET=200
-GPU1_OFFSET=300
+GPU0_OFFSET=20
+GPU1_OFFSET=35
 GPU0_PAYLOAD=""
 GPU1_PAYLOAD=""
+GPU2_PAYLOAD=""
+GPU3_PAYLOAD=""
+GPU0_DUMP=""
+GPU1_DUMP=""
+GPU2_DUMP=""
+GPU3_DUMP=""
 STRESS_SECONDS=30
 APPLY_NOW=1
 FORCE=0
 RESET_STOCK=0
 ASSUME_YES=0
 UNINSTALL=0
+PERSIST=0
+FAN_DISCOVER=0
+BOOT_UNITS=(v100-vfe-undervolt.service v100-dual-protection.service v100-dual-health.service v100-deadman.timer)
 
 usage() {
   cat <<'EOF'
 Usage: sudo ./install.sh [options]
 
-Installs UnderVolta permanently: files + CLI + stress verifier (needs nvcc),
-auto-detects V100 GPUs/vBIOS and writes /etc/v100/undervolt.conf, enables the
-RAM-only undervolt boot service and the guard/deadman, records stock reference
-hashes, applies the undervolt now, then verifies + hard-stress tests it.
+Default TRY-BEFORE-BOOT flow (current boot only):
+  1. read-only preflight: every GPU needs a payload for its exact detected vBIOS:
+     - generate locally from YOUR OWN vBIOS dump: --gpu0-dump FILE / --gpu1-dump FILE
+       (or place /etc/v100/gpu0_vbios_backup.rom and gpu1_vbios_backup.rom), or
+     - pass an explicit payload: --gpu0-payload FILE / --gpu1-payload FILE.
+     No modified NVIDIA firmware binaries are shipped in this repo. Unknown
+     vBIOS / missing payload fails closed before any file or service changes.
+  2. install files/units, build stress+verify binary (needs nvcc)
+  3. autoconfig payloads + /etc/v100/undervolt.conf
+  4. record stock hashes, apply RAM-only undervolt now, start guard/deadman
+     transiently (NOT enabled at boot), verify + hard-stress test
+  5. reboot restores stock; boot persistence stays OFF until you persist.
+
+Default offsets are conservative (+20 GPU0, +35 GPU1+). Matching a vBIOS does
+NOT mean an offset is safe for your silicon: start low, verify + stress + soak,
+and only then consider raising offsets. The reference rig's tested high offsets
+(+200 GPU0, +300 GPU1) can be requested explicitly with --gpu0-offset 200
+--gpu1-offset 300 after you understand the risk.
 
 Options:
-  --gpu0-offset N      VFE curve offset for GPU0 (default 200)
-  --gpu1-offset N      VFE curve offset for GPU1+ (default 300)
-  --gpu0-payload FILE  use explicit payload for GPU0 (own vBIOS)
-  --gpu1-payload FILE  use explicit payload for GPU1 (own vBIOS)
+  --gpu0-offset N      VFE curve offset for GPU0 (default 20)
+  --gpu1-offset N      VFE curve offset for GPU1+ (default 35)
+  --gpu0-dump FILE     generate GPU0 payload from your own full vBIOS dump
+  --gpu1-dump FILE     generate GPU1 payload from your own full vBIOS dump
+  --gpu2-dump FILE     generate GPU2 payload (3-4 GPU rigs; optional)
+  --gpu3-dump FILE     generate GPU3 payload (4 GPU rigs; optional)
+  --gpu0-payload FILE  use an explicit prebuilt payload for GPU0
+  --gpu1-payload FILE  use an explicit prebuilt payload for GPU1
+  --gpu2-payload FILE  use an explicit prebuilt payload for GPU2 (optional)
+  --gpu3-payload FILE  use an explicit prebuilt payload for GPU3 (optional)
+  --persist            after verify + stress SUCCEED, enable the 4 boot units
+                       (otherwise try-only: reboot restores stock)
+  --fan-discover       run fan discovery (v100-fan-max.sh --discover) after
+                       autoconfig and persist the detected fan mapping
   --stress-seconds S   hard stress duration after apply (default 30; 0=skip)
-  --no-apply           install + enable permanent boot service, do not inject now
+  --no-apply           install files/config + start guard transiently on stock;
+                       do not apply undervolt now, do not enable boot units
   --reset-stock-hashes overwrite saved stock reference hashes before apply
   --force              allow applying while GPU compute processes are running,
-                       and allow install/apply without nvcc verification (risky)
+                       and allow apply without nvcc verification (risky)
   -y, --yes            non-interactive (currently default; reserved)
   --uninstall          disable all UnderVolta services (reboot restores stock)
   -h, --help           show this help
+
+After a successful try, persist later without reinstalling:
+  sudo bee-undervolt persist
 EOF
 }
 
@@ -51,10 +92,8 @@ die() {
 
 rollback_services() {
   echo "ERROR: $*" >&2
-  echo "Disabling UnderVolta boot services; reboot to restore stock firmware/RAM state." >&2
-  systemctl disable --now v100-deadman.timer v100-deadman.service \
-    v100-dual-health.service v100-dual-protection.service v100-vfe-undervolt.service \
-    >/dev/null 2>&1 || true
+  echo "Disabling/stopping UnderVolta services; reboot to restore stock firmware/RAM state." >&2
+  systemctl disable --now "${BOOT_UNITS[@]}" >/dev/null 2>&1 || true
   exit 2
 }
 
@@ -74,6 +113,26 @@ while [ $# -gt 0 ]; do
     --gpu1-payload)
       [ $# -ge 2 ] || die "option $1 requires a value"
       GPU1_PAYLOAD="$2"; shift 2 ;;
+    --gpu2-payload)
+      [ $# -ge 2 ] || die "option $1 requires a value"
+      GPU2_PAYLOAD="$2"; shift 2 ;;
+    --gpu3-payload)
+      [ $# -ge 2 ] || die "option $1 requires a value"
+      GPU3_PAYLOAD="$2"; shift 2 ;;
+    --gpu0-dump)
+      [ $# -ge 2 ] || die "option $1 requires a value"
+      GPU0_DUMP="$2"; shift 2 ;;
+    --gpu1-dump)
+      [ $# -ge 2 ] || die "option $1 requires a value"
+      GPU1_DUMP="$2"; shift 2 ;;
+    --gpu2-dump)
+      [ $# -ge 2 ] || die "option $1 requires a value"
+      GPU2_DUMP="$2"; shift 2 ;;
+    --gpu3-dump)
+      [ $# -ge 2 ] || die "option $1 requires a value"
+      GPU3_DUMP="$2"; shift 2 ;;
+    --persist) PERSIST=1; shift ;;
+    --fan-discover) FAN_DISCOVER=1; shift ;;
     --stress-seconds)
       [ $# -ge 2 ] || die "option $1 requires a value"
       [[ "$2" =~ ^[0-9]+([.][0-9]+)?$ ]] || die "--stress-seconds must be a non-negative number (got '$2')"
@@ -87,6 +146,16 @@ while [ $# -gt 0 ]; do
     *) echo "install.sh: unknown option: $1" >&2; usage >&2; exit 1 ;;
   esac
 done
+
+for i in 0 1 2 3; do
+  pv="GPU${i}_PAYLOAD"; dv="GPU${i}_DUMP"
+  if [ -n "${!pv}" ] && [ -n "${!dv}" ]; then
+    die "use either --gpu${i}-payload or --gpu${i}-dump for GPU${i}, not both"
+  fi
+done
+if [ "$APPLY_NOW" != 1 ] && [ "$PERSIST" = 1 ]; then
+  die "--persist requires applying and verifying now (cannot combine with --no-apply); use 'sudo bee-undervolt persist' after a successful try"
+fi
 
 if [ "$(id -u)" != 0 ]; then
   die "run as root (sudo ./install.sh)"
@@ -152,15 +221,27 @@ fi
 
 echo "== UnderVolta installer =="
 echo "repo: $REPO_DIR"
+echo "mode: $([ "$PERSIST" = 1 ] && echo 'TRY + PERSIST on success' || echo 'TRY ONLY (current boot; reboot restores stock)')"
+
+TMPGEN="$(mktemp -d "${TMPDIR:-/tmp}/undervolta.XXXXXX")" || die "mktemp failed"
+cleanup_tmp() { rm -rf "$TMPGEN"; }
+trap cleanup_tmp EXIT
 
 # 0) Read-only preflight BEFORE installing/copying anything: every GPU must
-#    individually match a manifest payload for its exact vBIOS + requested
-#    offset, or have an explicit payload. Unknown vBIOS fails closed here
-#    without modifying config, payloads, services or any system state.
-echo "-- preflight: checking each GPU vBIOS against payloads/manifest.tsv (read-only)"
-if ! python3 - "$REPO_DIR" "$GPU0_OFFSET" "$GPU1_OFFSET" "$GPU0_PAYLOAD" "$GPU1_PAYLOAD" <<'PY'
+#    individually have a payload for its exact detected vBIOS + requested
+#    offset. Payloads come from the user's own vBIOS dump (generated locally)
+#    or explicit payload files; no firmware binaries are shipped. Unknown
+#    vBIOS / missing payload fails closed without modifying system state.
+echo "-- preflight: checking each GPU vBIOS + payload source (read-only; dumps generated into temp dir)"
+if ! python3 - "$REPO_DIR" "$GPU0_OFFSET" "$GPU1_OFFSET" \
+      "$GPU0_PAYLOAD" "$GPU1_PAYLOAD" "$GPU2_PAYLOAD" "$GPU3_PAYLOAD" \
+      "$GPU0_DUMP" "$GPU1_DUMP" "$GPU2_DUMP" "$GPU3_DUMP" \
+      "$TMPGEN" "$TMPGEN/payloads.env" <<'PY'
+import hashlib
 import importlib.machinery
 import importlib.util
+import shlex
+import subprocess
 import sys
 from pathlib import Path
 
@@ -168,12 +249,23 @@ sys.dont_write_bytecode = True
 repo = Path(sys.argv[1])
 gpu0_off = int(sys.argv[2])
 gpu1_off = int(sys.argv[3])
-gpu0_pay = sys.argv[4]
-gpu1_pay = sys.argv[5]
+pays = {i: sys.argv[4 + i] for i in range(4)}
+dumps_arg = {i: sys.argv[8 + i] for i in range(4)}
+tmpdir = Path(sys.argv[12])
+env_file = Path(sys.argv[13])
 loader = importlib.machinery.SourceFileLoader("under_volta_bu", str(repo / "scripts" / "bee-undervolt"))
 spec = importlib.util.spec_from_loader("under_volta_bu", loader)
 mod = importlib.util.module_from_spec(spec)
 loader.exec_module(mod)
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+resolved = dict(pays)
 try:
     gpus = mod.collect_gpus()
     if not gpus:
@@ -181,10 +273,90 @@ try:
     manifest = mod.parse_manifest((repo / "payloads" / "manifest.tsv").read_text())
     if not manifest:
         raise mod.UndervoltError("payloads/manifest.tsv has no valid entries")
+    ordered = sorted(gpus, key=lambda x: int(x["index"]))
+    if len(ordered) > 4:
+        raise mod.UndervoltError("found %d GPUs; only 1-4 GPUs are supported" % len(ordered))
+    idxs = [int(g["index"]) for g in ordered]
+    if idxs != list(range(len(ordered))):
+        raise mod.UndervoltError("GPU indices are not contiguous from 0: %s" % ", ".join(str(i) for i in idxs))
+    for g in ordered:
+        if "V100" not in str(g.get("name", "")):
+            raise mod.UndervoltError("GPU%s is %r, not a Tesla V100" % (g.get("index"), g.get("name")))
+    by_idx = {int(g["index"]): g for g in ordered}
+    gen = repo / "tools" / "build_vfe_payload.py"
+    given_dump = dict(dumps_arg)
+    for idx in range(4):
+        if idx not in by_idx:
+            if given_dump[idx]:
+                raise mod.UndervoltError("--gpu%d-dump given but no GPU%d was detected" % (idx, idx))
+            continue
+        if resolved[idx]:
+            if not Path(resolved[idx]).expanduser().is_file():
+                raise mod.UndervoltError("explicit payload for GPU%d not found: %s" % (idx, resolved[idx]))
+            resolved[idx] = str(Path(resolved[idx]).expanduser().resolve())
+            continue
+        dump = given_dump[idx]
+        if not dump:
+            auto = Path("/etc/v100/gpu%d_vbios_backup.rom" % idx)
+            if auto.is_file():
+                dump = str(auto)
+                print("preflight: using auto-detected vBIOS dump for GPU%d: %s" % (idx, auto))
+        if not dump:
+            continue
+        dp = Path(dump).expanduser()
+        if not dp.is_file():
+            raise mod.UndervoltError("vBIOS dump for GPU%d not found: %s" % (idx, dp))
+        if dp.stat().st_size <= 0:
+            raise mod.UndervoltError("vBIOS dump for GPU%d is empty: %s" % (idx, dp))
+        if not gen.is_file():
+            raise mod.UndervoltError("payload generator missing: %s (needed for --gpu%d-dump)" % (gen, idx))
+        g = by_idx[idx]
+        vbios = str(g.get("vbios_version", "")).strip()
+        offset = gpu0_off if idx == 0 else gpu1_off
+        out = tmpdir / ("gpu%d_vfe_plus%d.bin" % (idx, offset))
+        try:
+            if out.exists():
+                out.unlink()
+        except OSError:
+            pass
+        cmd = [sys.executable, str(gen), "--dump", str(dp), "--vbios", vbios,
+               "--offset", str(offset), "--output", str(out)]
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode != 0 or not out.is_file() or out.stat().st_size <= 0:
+            detail = (proc.stderr or proc.stdout or "").strip()
+            raise mod.UndervoltError(
+                "payload generation failed for GPU%d (vBIOS %s, offset +%d, dump %s): %s"
+                % (idx, vbios, offset, dp, detail[-800:] or "generator returned %d" % proc.returncode))
+        resolved[idx] = str(out.resolve())
+        got_sha = sha256_file(out)
+        choice = mod.match_payload(manifest, vbios, offset, idx)
+        if choice is not None:
+            fname, exp_sha, exp_size = choice
+            if exp_size and out.stat().st_size != int(exp_size):
+                raise mod.UndervoltError(
+                    "generated payload size mismatch for GPU%d vBIOS %s +%d: got %d, manifest %s expects %s; refusing"
+                    % (idx, vbios, offset, out.stat().st_size, fname, exp_size))
+            if exp_sha and got_sha.lower() != str(exp_sha).lower():
+                raise mod.UndervoltError(
+                    "generated payload SHA256 mismatch for GPU%d vBIOS %s +%d: got %s, manifest %s expects %s; refusing"
+                    % (idx, vbios, offset, got_sha, fname, exp_sha))
+            print("preflight: generated GPU%d payload matches manifest reference %s" % (idx, fname))
+        else:
+            print("preflight: generated GPU%d payload from your dump (no manifest reference for this offset)" % idx)
+        print("  GPU%d vBIOS=%s offset=+%d dump=%s bytes=%d sha256=%s"
+              % (idx, vbios, offset, dp, out.stat().st_size, got_sha))
     plan = mod.plan_payloads(gpus, manifest, repo / "payloads",
-                             gpu0_off, gpu1_off, gpu0_pay, gpu1_pay)
+                             gpu0_off, gpu1_off,
+                             resolved.get(0, ""), resolved.get(1, ""),
+                             resolved.get(2, ""), resolved.get(3, ""))
 except mod.UndervoltError as err:
     print("preflight: " + str(err), file=sys.stderr)
+    if "no payload" in str(err) or "manifest payload missing" in str(err):
+        print("preflight: no payload is available for every detected GPU. UnderVolta does not "
+              "ship firmware binaries. Provide your own full vBIOS dump with "
+              "--gpu0-dump/--gpu1-dump (or place /etc/v100/gpu0_vbios_backup.rom and "
+              "gpu1_vbios_backup.rom), or pass --gpu0-payload/--gpu1-payload. "
+              "Never reuse another card's firmware payload.", file=sys.stderr)
     sys.exit(1)
 except OSError as err:
     print("preflight: cannot read GPU/manifest data: %s" % err, file=sys.stderr)
@@ -194,14 +366,27 @@ for p in plan:
     print("  GPU%d %s vbios=%s offset=+%d <- %s (%s)" % (
         p["idx"], p["bdf"], p["vbios"], p["offset"], p["src"],
         "explicit payload" if p["explicit"] else "manifest payload"))
+with open(env_file, "w") as fh:
+    for i in range(4):
+        fh.write("PF_GPU%d_PAYLOAD=%s\n" % (i, shlex.quote(resolved.get(i) or "")))
 PY
 then
-  die "GPU vBIOS/payload preflight failed; nothing was installed or changed (see above). For an unknown vBIOS supply your own payload (--gpu0-payload/--gpu1-payload) or generate one per payloads/README.md."
+  die "GPU vBIOS/payload preflight failed; nothing was installed or changed (see above)"
+fi
+# shellcheck disable=SC1090
+. "$TMPGEN/payloads.env"
+PF_GPU0_PAYLOAD=${PF_GPU0_PAYLOAD:-}
+PF_GPU1_PAYLOAD=${PF_GPU1_PAYLOAD:-}
+PF_GPU2_PAYLOAD=${PF_GPU2_PAYLOAD:-}
+PF_GPU3_PAYLOAD=${PF_GPU3_PAYLOAD:-}
+
+if [ "$GPU0_OFFSET" -lt 100 ] || [ "$GPU1_OFFSET" -lt 100 ]; then
+  echo "NOTE: conservative offsets selected (GPU0=+${GPU0_OFFSET}, GPU1=+${GPU1_OFFSET}). A matching vBIOS does NOT mean an offset is safe: every GPU die differs. Verify + stress + soak before raising offsets (reference rig tested high offsets: --gpu0-offset 200 --gpu1-offset 300, yours may differ)."
 fi
 
-# 1) Install payloads, config template, scripts and units.
+# 1) Install payload manifest (metadata/hashes only), config template, scripts and units.
 install -d /etc/v100 /etc/v100/bee-undervolt/payloads /usr/local/sbin /usr/local/libexec /usr/local/libexec/bee-undervolt
-cp -f "$REPO_DIR"/payloads/* /etc/v100/bee-undervolt/payloads/
+install -m 0644 "$REPO_DIR/payloads/manifest.tsv" /etc/v100/bee-undervolt/payloads/manifest.tsv
 install -m 0644 "$REPO_DIR/scripts/undervolt.conf.example" /etc/v100/undervolt.conf.example
 install -m 0755 "$REPO_DIR/scripts/v100-vfe-undervolt.sh" /usr/local/sbin/v100-vfe-undervolt.sh
 install -m 0755 "$REPO_DIR/scripts/bee-undervolt" /usr/local/sbin/bee-undervolt
@@ -209,6 +394,22 @@ ln -sf /usr/local/sbin/bee-undervolt /usr/local/bin/bee-undervolt
 install -m 0755 "$REPO_DIR/scripts/v100-guard.py" /usr/local/libexec/v100-guard.py
 install -m 0755 "$REPO_DIR/scripts/v100-deadman.py" /usr/local/libexec/v100-deadman.py
 install -m 0755 "$REPO_DIR/scripts/v100-fan-max.sh" /usr/local/libexec/v100-fan-max.sh
+if [ -f "$REPO_DIR/tools/build_vfe_payload.py" ]; then
+  install -m 0755 "$REPO_DIR/tools/build_vfe_payload.py" /usr/local/libexec/bee-undervolt/build_vfe_payload.py
+fi
+# Keep the user's own dumps under /etc/v100 (root-only) so later re-runs and
+# autoconfig can auto-detect them without re-supplying paths. Preflight already
+# validated them; nothing is copied on preflight failure.
+for i in 0 1 2 3; do
+  dv="GPU${i}_DUMP"; d="${!dv:-}"
+  dest="/etc/v100/gpu${i}_vbios_backup.rom"
+  if [ -n "$d" ] && [ -f "$d" ]; then
+    src_real=$(readlink -f "$d" 2>/dev/null || echo "$d")
+    if [ "$src_real" != "$dest" ]; then
+      install -m 0600 "$d" "$dest"
+    fi
+  fi
+done
 for u in scripts/v100-vfe-undervolt.service scripts/systemd/v100-dual-protection.service \
          scripts/systemd/v100-dual-health.service scripts/systemd/v100-deadman.service \
          scripts/systemd/v100-deadman.timer; do
@@ -241,61 +442,68 @@ echo "-- autoconfiguring payloads and /etc/v100/undervolt.conf"
 AUTOCFG=(/usr/local/sbin/bee-undervolt autoconfig --payload-dir /etc/v100/bee-undervolt/payloads \
          --conf-template /etc/v100/undervolt.conf.example \
          --gpu0-offset "$GPU0_OFFSET" --gpu1-offset "$GPU1_OFFSET")
-if [ -n "$GPU0_PAYLOAD" ]; then
-  AUTOCFG+=(--gpu0-payload "$GPU0_PAYLOAD")
-fi
-if [ -n "$GPU1_PAYLOAD" ]; then
-  AUTOCFG+=(--gpu1-payload "$GPU1_PAYLOAD")
-fi
+for i in 0 1 2 3; do
+  pv="PF_GPU${i}_PAYLOAD"; p="${!pv:-}"
+  if [ -n "$p" ]; then AUTOCFG+=("--gpu${i}-payload" "$p"); fi
+done
 if ! "${AUTOCFG[@]}"; then
   die "autoconfiguration failed (message above); nothing was applied or enabled"
 fi
 
-# 4) Enable permanent boot services. Do not enable the undervolt boot service
-#    unless verification is available (nvcc built the stress/verify binary) or
-#    the user explicitly forced an unverified install.
 systemctl daemon-reload
-if ! systemctl enable v100-dual-protection.service v100-dual-health.service \
-     v100-deadman.timer >/dev/null; then
-  die "systemctl enable of guard/deadman services failed"
-fi
-UNDERVOLT_ENABLED=0
-if [ "$STRESS_OK" = 1 ] || [ "$FORCE" = 1 ]; then
-  if ! systemctl enable v100-vfe-undervolt.service >/dev/null; then
-    die "systemctl enable of v100-vfe-undervolt.service failed"
+# Try-before-boot: never leave persistent boot symlinks behind unless --persist
+# succeeds after verify+stress. Disable any from an earlier install first.
+systemctl disable "${BOOT_UNITS[@]}" >/dev/null 2>&1 || true
+
+if [ "$FAN_DISCOVER" = 1 ]; then
+  echo "-- fan discovery (safe PWM/RPM probe; persists FAN_PATH/FAN_PWM_CHANNELS)"
+  if ! /usr/local/libexec/v100-fan-max.sh --discover; then
+    echo "WARNING: fan discovery failed; continuing with FAN_PATH=auto (guard will skip fan control if no Fintek F71889A/f71882fg controller is found)." >&2
   fi
-  UNDERVOLT_ENABLED=1
-else
-  echo "WARNING: nvcc is missing, so the payload cannot be hash-verified/stress-tested yet."
-  echo "         Guard + deadman are installed/enabled, but the boot undervolt service is NOT enabled."
-  echo "         Install the CUDA toolkit (nvcc) and re-run install.sh, or re-run with --force"
-  echo "         to enable/apply without verification (not recommended)."
+fi
+
+start_guard_transient() {
+  # Guard/deadman are safe on stock too; they run NOW but are not enabled at boot.
+  if ! systemctl start v100-dual-protection.service v100-dual-health.service v100-deadman.timer >/dev/null 2>&1; then
+    echo "WARNING: guard/deadman transient start failed; check: systemctl status v100-dual-protection v100-dual-health --no-pager" >&2
+    return 1
+  fi
+  return 0
+}
+
+UNDERVOLT_ALLOWED=0
+if [ "$STRESS_OK" = 1 ] || [ "$FORCE" = 1 ]; then
+  UNDERVOLT_ALLOWED=1
 fi
 
 if [ "$APPLY_NOW" != 1 ]; then
-  if [ "$UNDERVOLT_ENABLED" = 1 ]; then
-    cat <<'EOF'
+  echo "-- --no-apply: files + config installed; starting guard/deadman transiently on stock (boot persistence stays OFF)"
+  start_guard_transient || true
+  if [ "$STRESS_OK" != 1 ]; then
+    echo "WARNING: nvcc is missing, so verification/stress cannot run yet." >&2
+  fi
+  cat <<'EOF'
 
-Installed and enabled for next boot.
-To apply now without rebooting:
+Installed (TRY/current-boot only; nothing was applied and no boot unit was enabled).
+To test the RAM undervolt now (this boot only):
   sudo bee-undervolt apply
-Then verify + stress:
   sudo bee-undervolt verify
   sudo bee-undervolt stress --hard --seconds 300
+If verify + stress pass and you accept the risk:
+  sudo bee-undervolt persist
+Reboot restores stock firmware.
 EOF
-    exit 0
-  fi
-  echo "Guard installed and enabled; undervolt NOT enabled until nvcc is available or --force is used." >&2
+  exit 0
+fi
+
+if [ "$UNDERVOLT_ALLOWED" != 1 ]; then
+  echo "-- nvcc missing: guard/deadman installed and started transiently on stock; undervolt NOT applied and NOT persisted." >&2
+  start_guard_transient || true
+  echo "Install the CUDA toolkit (nvcc) and re-run install.sh, or re-run with --force to skip hash verification/stress (not recommended)." >&2
   exit 1
 fi
 
-if [ "$UNDERVOLT_ENABLED" != 1 ]; then
-  echo "Guard installed and enabled; undervolt was NOT applied because verification is unavailable." >&2
-  echo "Install CUDA toolkit (nvcc) and re-run install.sh, or re-run with --force to skip verification." >&2
-  exit 1
-fi
-
-# 5) Record stock reference hashes BEFORE injecting (if available).
+# 4) Record stock reference hashes BEFORE injecting (if verification available).
 if [ "$STRESS_OK" = 1 ]; then
   if [ ! -f /etc/v100/bee-undervolt/stock_hashes.json ] || [ "$RESET_STOCK" = 1 ]; then
     echo "-- recording stock deterministic hashes"
@@ -307,8 +515,8 @@ else
   echo "WARNING: skipping stock hash recording (nvcc unavailable; --force given)."
 fi
 
-# 6) Apply RAM-only undervolt now and restart guard/deadman.
-echo "-- applying RAM vBIOS undervolt now"
+# 5) Apply RAM-only undervolt NOW for the current boot (starts guard/deadman transiently).
+echo "-- applying RAM vBIOS undervolt now (current boot only; boot persistence stays OFF unless --persist)"
 if [ "$FORCE" = 1 ]; then
   if ! /usr/local/sbin/bee-undervolt apply --force; then
     rollback_services "payload injection/apply failed (see /var/log/v100-vfe-undervolt.log)"
@@ -319,7 +527,7 @@ else
   fi
 fi
 
-# 7) Verify after apply + run harder stress.
+# 6) Verify after apply + run harder stress.
 if [ "$STRESS_OK" = 1 ]; then
   echo "-- verifying deterministic hashes (stock vs undervolt)"
   if ! /usr/local/sbin/bee-undervolt verify; then
@@ -331,14 +539,35 @@ if [ "$STRESS_OK" = 1 ]; then
       rollback_services "hard stress test failed"
     fi
   else
-    echo "-- skipping hard stress (--stress-seconds 0); run 'sudo bee-undervolt stress --hard --seconds 300' soon"
+    echo "-- skipping hard stress (--stress-seconds 0); run 'sudo bee-undervolt stress --hard --seconds 300' before persisting"
   fi
 else
-  echo "WARNING: verification/stress skipped (nvcc missing, --force given); install CUDA toolkit and re-run install.sh before trusting this setting." >&2
+  echo "WARNING: verification/stress skipped (nvcc missing, --force given); install CUDA toolkit and run verify/stress before trusting or persisting this setting." >&2
+fi
+
+# 7) Only after success: persist boot units if explicitly requested.
+if [ "$PERSIST" = 1 ]; then
+  echo "-- persisting boot services (enable at boot): ${BOOT_UNITS[*]}"
+  if ! systemctl enable "${BOOT_UNITS[@]}" >/dev/null 2>&1; then
+    rollback_services "failed to enable persistent boot units"
+  fi
+  for u in "${BOOT_UNITS[@]}"; do
+    if ! systemctl is-enabled --quiet "$u"; then
+      rollback_services "boot unit $u is not enabled after persist"
+    fi
+  done
 fi
 
 echo
-echo "== Installed + applied permanently =="
+if [ "$PERSIST" = 1 ]; then
+  echo "== Installed + verified + PERSISTED (boot units enabled) =="
+else
+  echo "== TRY SUCCESSFUL - CURRENT BOOT ONLY (boot persistence DISABLED) =="
+  echo "The undervolt is active now and guard/deadman are running transiently."
+  echo "Reboot restores stock firmware; no undervolt boot unit is enabled."
+  echo "If verify + stress passed and you accept the risk, persist with:"
+  echo "  sudo bee-undervolt persist"
+fi
 /usr/local/sbin/bee-undervolt status
 cat <<'EOF'
 
@@ -346,8 +575,9 @@ Useful commands:
   sudo bee-undervolt status
   sudo bee-undervolt verify
   sudo bee-undervolt stress --hard --seconds 300
+  sudo bee-undervolt persist          # enable boot persistence after a good try
   sudo bee-undervolt emergency-clear
   sudo bee-undervolt uninstall --yes
-Reboot restores stock firmware unless the boot service is enabled.
+Reboot restores stock firmware unless boot persistence is enabled.
 EOF
 exit 0
