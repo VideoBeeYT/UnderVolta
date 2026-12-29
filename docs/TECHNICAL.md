@@ -1,11 +1,11 @@
-# Technical report — UnderVolta
+# Technical report - UnderVolta
 
 ## 1. Test hardware
 
-- 2× NVIDIA Tesla V100-PCIE-16GB (`sm_70`), reference BDFs `0000:02:00.0` and `0000:03:00.0`
+- 2x NVIDIA Tesla V100-PCIE-16GB (`sm_70`), reference BDFs `0000:02:00.0` and `0000:03:00.0`
 - Reference host: Xeon E5-1650, 16 GB host RAM, Ubuntu 24.04, NVIDIA proprietary driver `580.178.04`/`580.196.07`
 - VBIOS versions:
-  - GPU0: `88.00.8D.00.08` (bug: board has 32 GB? No — 16 GB V100-PCIE; backup `/home/gabriels/nvflash_dl/gpu0_vbios_backup.rom`, 342,528 B full ROM dump)
+  - GPU0: `88.00.8D.00.08` (bug: board has 32 GB? No - 16 GB V100-PCIE; backup `/home/gabriels/nvflash_dl/gpu0_vbios_backup.rom`, 342,528 B full ROM dump)
   - GPU1: `88.00.4F.00.04` (16 GB; backup 330,240 B full ROM dump, inforom backup 17,292 B)
 - Safety envelope: ECC on, 200 W power cap, 85% fan PWM via Fintek F71889A (`f71882fg`), stock HBM clock **877.5 MHz** (never overclock memory).
 
@@ -52,19 +52,19 @@ Stress tool: `scripts/stress/stress_clock.py` with `scripts/stress/hard_stress` 
 | Offset | GPU0 power | GPU1 power | Notes |
 | ---: | ---: | ---: | --- |
 | stock | 113 W | 114 W | baseline |
-| +50 | — | 109 W | |
-| +75 | — | 107 W | |
-| +100 | — | 105 W | |
-| +125 | — | 103 W | |
-| +150 | — | 102 W | |
-| +175 | — | 98 W | |
+| +50 | - | 109 W | |
+| +75 | - | 107 W | |
+| +100 | - | 105 W | |
+| +125 | - | 103 W | |
+| +150 | - | 102 W | |
+| +175 | - | 98 W | |
 | +200 | 94 W | 97 W | deployed GPU0 default |
-| +250 | — | 92 W | |
-| +300 | **88 W** | **91–92 W** | deployed GPU1 default; GPU0 +300 validated clean |
+| +250 | - | 92 W | |
+| +300 | **88 W** | **91-92 W** | deployed GPU1 default; GPU0 +300 validated clean |
 | +400 | 87 W | ~92 W | voltage floor, no useful gain |
 | +500 | 87 W | ~92 W | backed off |
 
-SM clocks stayed at 1380 MHz (max reported 1380 MHz) during all runs; temps 33–38 °C with 85% fans; ECC and retired pages unchanged.
+SM clocks stayed at 1380 MHz (max reported 1380 MHz) during all runs; temps 33-38  degC with 85% fans; ECC and retired pages unchanged.
 
 ### Correctness and stability gates
 
@@ -120,7 +120,7 @@ PCIe BAR1 P2P preconditions can be rejected on virtualized/IOMMU hosts (`BAR1 un
    - `verify_kernel` FFMA hash and `verify_mma` MMA hash vs stock
    - `stress_clock.py` 8 s power/clocks/temperature
    - ECC/retired counters + Xid check
-   - ≥10 min full-load soak before keeping the setting.
+   - >=10 min full-load soak before keeping the setting.
 6. Back off one step from any anomaly; keep 200 W cap + fans + ECC guard enabled.
 
 ## 7. Revert

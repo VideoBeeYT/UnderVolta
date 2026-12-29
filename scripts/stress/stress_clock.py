@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""持续负载 + 时钟/功耗/温度采样。
+"""???? + ??/??/?????
 
-用 CUDA driver API + PTX JIT 跑寄存器常驻的 mma.sync 循环（Volta tensor core），
-不依赖 torch / nvcc。压测期间后台采样 nvidia-smi，输出实际达到的最高 SM 时钟、
-功耗与温度。
+? CUDA driver API + PTX JIT ??????? mma.sync ???Volta tensor core??
+??? torch / nvcc????????? nvidia-smi?????????? SM ???
+??????
 
-用法:
-    python3 stress_clock.py [pci地址] [秒数]
+??:
+    python3 stress_clock.py [pci??] [??]
     python3 stress_clock.py 0000:04:00.0 20
 """
 import ctypes as C
@@ -17,7 +17,7 @@ import time
 
 PCI = sys.argv[1] if len(sys.argv) > 1 else "0000:04:00.0"
 SECS = float(sys.argv[2]) if len(sys.argv) > 2 else 20.0
-SMI_INDEX = PCI          # 用 PCI 地址定位，避免索引变化
+SMI_INDEX = PCI          # ? PCI ???????????
 
 CU = C.CDLL("libcuda.so.1")
 CU.cuInit.argtypes = [C.c_uint]
@@ -32,7 +32,7 @@ CU.cuModuleGetFunction.argtypes = [C.POINTER(C.c_void_p), C.c_void_p, C.c_char_p
 CU.cuLaunchKernel.argtypes = [C.c_void_p] + [C.c_uint] * 6 + [C.c_uint, C.c_void_p, C.c_void_p, C.c_void_p]
 CU.cuCtxSynchronize.argtypes = []
 
-CHAINS = 8               # 独立依赖链数量：越多 ILP 越高、功耗越大
+CHAINS = 8               # ?????????? ILP ???????
 MMA = "mma.sync.aligned.m8n8k4.row.col.f16.f16.f16.f16"
 
 
@@ -82,7 +82,7 @@ def main():
     dev = C.c_int()
     rc = CU.cuDeviceGetByPCIBusId(C.byref(dev), PCI.encode())
     if rc:
-        sys.exit(f"cuDeviceGetByPCIBusId({PCI}) 失败 rc={rc}")
+        sys.exit(f"cuDeviceGetByPCIBusId({PCI}) ?? rc={rc}")
     ctx = C.c_void_p()
     CU.cuDevicePrimaryCtxRetain(C.byref(ctx), dev)
     CU.cuCtxSetCurrent(ctx)
@@ -92,7 +92,7 @@ def main():
     opts = (C.c_int * 3)(5, 6, 8)          # ERROR_LOG_BUFFER, SIZE, TARGET_FROM_CUCONTEXT
     vals = (C.c_void_p * 3)(C.cast(log, C.c_void_p), C.c_void_p(16384), C.c_void_p(1))
     if CU.cuModuleLoadDataEx(C.byref(mod), PTX.encode(), 3, opts, vals):
-        sys.exit("PTX JIT 失败:\n" + log.value.decode(errors="replace"))
+        sys.exit("PTX JIT ??:\n" + log.value.decode(errors="replace"))
 
     fn = C.c_void_p()
     CU.cuModuleGetFunction(C.byref(fn), mod, b"mma_stress")
@@ -110,13 +110,13 @@ def main():
                           C.cast(args, C.c_void_p), None)
         CU.cuCtxSynchronize()
 
-    # --- 口径校准：先跑一次小规模，测每次迭代耗时 ---
+    # --- ???????????????????? ---
     t0 = time.time()
-    launch(200000)                      # 足够长以摊薄启动开销
+    launch(200000)                      # ??????????
     per_iter = (time.time() - t0) / 200000
     iters = max(200000, int(SECS / per_iter))
     est = iters * per_iter
-    print(f"校准: 每迭代 {per_iter*1e6:.1f} µs -> 用 {iters} 次迭代, 预计 {est:.1f} s")
+    print(f"??: ??? {per_iter*1e6:.1f} ?s -> ? {iters} ???, ?? {est:.1f} s")
 
     samples = []
     stop = threading.Event()
@@ -131,7 +131,7 @@ def main():
             time.sleep(0.25)
 
     baseline = smi("vbios_version,power.limit,power.max_limit,clocks.max.sm")
-    print(f"压测前: vbios={baseline[0]} limit={baseline[1]}W max={baseline[2]}W max_sm={baseline[3]}MHz")
+    print(f"???: vbios={baseline[0]} limit={baseline[1]}W max={baseline[2]}W max_sm={baseline[3]}MHz")
 
     th = threading.Thread(target=sampler, daemon=True)
     th.start()
@@ -156,24 +156,24 @@ def main():
 
     def stat(name, a, unit):
         if not a:
-            print(f"  {name}: 无样本")
+            print(f"  {name}: ???")
             return
         a_sorted = sorted(a)
         med = a_sorted[len(a_sorted) // 2]
-        print(f"  {name}: 最大 {max(a):.0f}{unit}  中位 {med:.0f}{unit}  最小 {min(a):.0f}{unit}  ({len(a)} 样本)")
+        print(f"  {name}: ?? {max(a):.0f}{unit}  ?? {med:.0f}{unit}  ?? {min(a):.0f}{unit}  ({len(a)} ??)")
 
-    print(f"\n压测结束，实际耗时 {dur:.1f} s，采样 {len(samples)} 点")
-    stat("SM 时钟", clk, " MHz")
-    stat("功耗", pwr, " W")
-    stat("温度", tmp, " °C")
+    print(f"\n????????? {dur:.1f} s??? {len(samples)} ?")
+    stat("SM ??", clk, " MHz")
+    stat("??", pwr, " W")
+    stat("??", tmp, "  degC")
 
-    # 结论判定
+    # ????
     limit = float(baseline[1].split()[0]) if baseline[1][0].isdigit() else 0
     if clk:
         peak = max(clk)
-        print(f"\n判定: 负载下 SM 时钟峰值 {peak:.0f} MHz"
-              f"（VBIOS 上报上限 {baseline[3].split()[0]} MHz）")
-        print(f"      功耗峰值 {max(pwr):.0f} W（当前功耗上限 {baseline[1]}）" if pwr else "")
+        print(f"\n??: ??? SM ???? {peak:.0f} MHz"
+              f"?VBIOS ???? {baseline[3].split()[0]} MHz?")
+        print(f"      ???? {max(pwr):.0f} W??????? {baseline[1]}?" if pwr else "")
 
 
 if __name__ == "__main__":

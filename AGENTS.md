@@ -1,4 +1,4 @@
-# AGENTS.md — UnderVolta agent installation playbook
+# AGENTS.md - UnderVolta agent installation playbook
 
 This file is for an AI coding agent (any agent: Claude, DeepSeek, Codex, etc.)
 helping a user install and permanently apply UnderVolta on a Linux
@@ -9,7 +9,7 @@ gates.
 
 - Injects a per-GPU **RAM-only** VBIOS payload (`vbios=` registry key) that
   shifts the Volta VFE GPC voltage/frequency curve up (`+200/+300` MHz-equivalent)
-  → lower power at stock 1380 MHz clocks.
+  -> lower power at stock 1380 MHz clocks.
 - Never writes physical flash. Reboot or `rmmod nvidia` restores stock.
 - Never changes HBM memory clock (keep 877 MHz stock; recovered HBM pages must
   not be risked).

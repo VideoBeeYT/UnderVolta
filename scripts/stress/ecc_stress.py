@@ -56,7 +56,7 @@ out_lines = []
 def reader():
     for line in proc.stdout:
         out_lines.append(line)
-        if "压测结束" in line or "SM 时钟" in line:
+        if "????" in line or "SM ??" in line:
             print(line.rstrip(), flush=True)
 rt = threading.Thread(target=reader, daemon=True); rt.start()
 deadline = time.time() + float(secs) * 4 + 90

@@ -122,7 +122,7 @@ if [ -n "$NVCC" ]; then
     tail -20 /var/log/bee-undervolt-build.log >&2 || true
   fi
 else
-  echo "WARNING: nvcc not found — verify/stress commands will be unavailable until CUDA toolkit is installed and install.sh re-run." >&2
+  echo "WARNING: nvcc not found - verify/stress commands will be unavailable until CUDA toolkit is installed and install.sh re-run." >&2
 fi
 
 # 3) Auto-detect GPUs/vBIOS and write /etc/v100/undervolt.conf + payload copies.
