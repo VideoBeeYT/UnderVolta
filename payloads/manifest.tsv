@@ -1,14 +1,18 @@
 VBIOS	OFFSET	GPU_HINT	FILE	SHA256	BYTES
 # METADATA/HASHES ONLY - no modified NVIDIA firmware binaries are shipped in this repo.
 # Payloads are generated locally from YOUR OWN vBIOS dump (tools/build_vfe_payload.py,
-# install.sh --gpu0-dump/--gpu1-dump, or bee-undervolt autoconfig --gpuN-dump) or
-# supplied explicitly (--gpu0-payload/--gpu1-payload). Rows below are known-good
-# reference hashes for the reference rig's exact vBIOS + offsets (+200/+300, NOT
-# defaults); matching a vBIOS never implies an offset is safe for your silicon.
+# install.sh --gpuN-dump, or bee-undervolt autoconfig --gpuN-dump) or supplied
+# explicitly (--gpuN-payload). Rows below are known-good reference hashes for the
+# listed vBIOS + offset. Default floor is a SINGLE UNIFORM +100 for every GPU
+# (GPU numbering says nothing about silicon). Matching a vBIOS never implies an
+# offset is safe for your silicon: verify + stress + soak, or use `bee-undervolt
+# calibrate` for a smart per-GPU offset search. Other positive offsets (<=500)
+# can be generated from your own dump and are not checked against these rows.
 # Columns: VBIOS  OFFSET  GPU_HINT  expected-file  SHA256  BYTES
-# Conservative defaults first (generate locally from your own dump); then the
-# reference rig's tested high offsets. Other positive offsets (<=500) can be
-# generated from your own dump and are not checked against these rows.
+# Uniform default floor +100 first:
+88.00.8D.00.08	100	0	gpu0_vfe_plus100.bin	0e85df69ffbe1a830e09b823bd4c5e367335899e2988e30d95efe18019eab85a	339968
+88.00.4F.00.04	100	1	gpu1_vfe_plus100.bin	e6cbc1438cc42c06fc084406b79171635b55c0218bdc08d2be8bdc87638efdb9	327680
+# Earlier conservative reference values and reference-rig tested high offsets (metadata only):
 88.00.8D.00.08	20	0	gpu0_vfe_plus20.bin	4199774a7552d6616f212afaa786c75eda1f15229e5155d2bf74f61a0a716f08	339968
 88.00.4F.00.04	35	1	gpu1_vfe_plus35.bin	c8a378815ffe7cc85ab62b57ce79d518806a8bfe645a70eafef9af611374ea79	327680
 88.00.8D.00.08	200	0	gpu0_vfe_plus200.bin	ecde395525fd5ec3205f0f239304bdb4b238265ba6599db4c91f9443f5a11f95	339968

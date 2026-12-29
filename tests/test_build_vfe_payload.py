@@ -329,6 +329,156 @@ class BuildVfePayloadTests(unittest.TestCase):
             self.assertEqual(r.returncode, 2)
             self.assertIn("not found", r.stderr)
 
+    def test_check_dump_synthetic(self):
+        mod = self.mod
+        blob = make_synthetic_rom()
+        info = mod.inspect_dump(blob, "88.00.4F.00.04")
+        self.assertTrue(info["ok"])
+        self.assertTrue(info["layout_ok"])
+        self.assertEqual(info["vbios"], "88.00.4F.00.04")
+        self.assertEqual(info["vendor"], 0x10DE)
+        self.assertEqual(info["device"], 0x1DB4)
+        self.assertEqual(info["npds_device"], 0x1D80)
+        self.assertEqual(info["trailers"], 1)
+        self.assertEqual(info["root"], 9)
+        self.assertEqual(info["slot"], 42)
+        self.assertEqual(info["size"], len(blob))
+        self.assertEqual(len(info["sha256"]), 64)
+        # mismatched expected vBIOS: layout still supported but check fails
+        info = mod.inspect_dump(blob, "88.00.8D.00.08")
+        self.assertFalse(info["ok"])
+        self.assertTrue(info["layout_ok"])
+        self.assertFalse(info["vbios_match"])
+        self.assertIn("does not match --vbios", info["error"])
+        # unsupported device: reports IDs/vBIOS but layout fails closed
+        bad = make_synthetic_rom(device=0x1DB9)
+        info = mod.inspect_dump(bad)
+        self.assertFalse(info["ok"])
+        self.assertFalse(info["layout_ok"])
+        self.assertEqual(info["vbios"], "88.00.4F.00.04")
+        self.assertEqual(info["device"], 0x1DB9)
+        self.assertIn("not a supported Tesla V100", info["error"])
+
+    def test_check_dump_cli(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dump = root / "my_dump.rom"
+            blob = make_synthetic_rom()
+            dump.write_bytes(blob)
+            r = subprocess.run([sys.executable, str(GENERATOR), "--check-dump", str(dump),
+                                "--vbios", "88.00.4F.00.04"], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            out = r.stdout
+            self.assertIn("PASS:", out)
+            self.assertIn("vBIOS version: 88.00.4F.00.04", out)
+            self.assertIn("PCI IDs: vendor=0x10de device=0x1db4", out)
+            self.assertIn("NPDS chip=0x1d80", out)
+            self.assertIn("size: %d bytes" % len(blob), out)
+            self.assertIn(self.mod.hashlib.sha256(blob).hexdigest(), out)
+            self.assertIn("layout: SUPPORTED", out)
+            self.assertEqual(sorted(p.name for p in root.iterdir()), ["my_dump.rom"])
+            # mismatch -> FAIL + rc 2, still no files written
+            r = subprocess.run([sys.executable, str(GENERATOR), "--check-dump", str(dump),
+                                "--vbios", "88.00.8D.00.08"], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 2)
+            self.assertIn("FAIL:", r.stdout)
+            self.assertIn("does NOT match --vbios 88.00.8D.00.08", r.stdout)
+            self.assertEqual(sorted(p.name for p in root.iterdir()), ["my_dump.rom"])
+            # unsupported -> FAIL + rc 2
+            bad = root / "bad.rom"
+            bad.write_bytes(make_synthetic_rom(device=0x1DB9))
+            r = subprocess.run([sys.executable, str(GENERATOR), "--check-dump", str(bad)],
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode, 2)
+            self.assertIn("layout: UNSUPPORTED", r.stdout)
+            self.assertIn("FAIL:", r.stdout)
+            self.assertIn("PCI IDs: vendor=0x10de device=0x1db9", r.stdout)
+            # missing -> rc 2 stderr error
+            r = subprocess.run([sys.executable, str(GENERATOR), "--check-dump", str(root / "missing.rom")],
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode, 2)
+            self.assertIn("not found", r.stderr)
+            # --check-dump cannot be combined with payload output options
+            out_path = root / "should_not_exist.bin"
+            r = subprocess.run([sys.executable, str(GENERATOR), "--check-dump", str(dump),
+                                "--offset", "100", "--output", str(out_path)],
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode, 2)
+            self.assertFalse(out_path.exists())
+            # build mode requires --dump/--offset/--output when not checking
+            r = subprocess.run([sys.executable, str(GENERATOR)], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 2)
+            self.assertIn("--dump, --offset and --output are required", r.stderr)
+
+    @unittest.skipUnless(HAVE_FIXTURES, "offline VBIOS/payload fixtures not present")
+    def test_check_dump_real_fixtures(self):
+        g0 = FIXTURE_DIR / "gpu0_vbios_backup.rom"
+        g1 = FIXTURE_DIR / "gpu1_vbios_backup.rom"
+        r = subprocess.run([sys.executable, str(GENERATOR), "--check-dump", str(g0),
+                            "--vbios", "88.00.8D.00.08"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("PASS:", r.stdout)
+        self.assertIn("vBIOS version: 88.00.8D.00.08", r.stdout)
+        self.assertIn("device=0x1db4", r.stdout)
+        r = subprocess.run([sys.executable, str(GENERATOR), "--check-dump", str(g1),
+                            "--vbios", "88.00.4F.00.04"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("PASS:", r.stdout)
+        self.assertIn("vBIOS version: 88.00.4F.00.04", r.stdout)
+        r = subprocess.run([sys.executable, str(GENERATOR), "--check-dump", str(g1),
+                            "--vbios", "88.00.8D.00.08"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("FAIL:", r.stdout)
+
+    @unittest.skipUnless(HAVE_FIXTURES, "offline VBIOS/payload fixtures not present")
+    def test_plus100_payload_hashes(self):
+        mod = self.mod
+        g0 = (FIXTURE_DIR / "gpu0_vbios_backup.rom").read_bytes()
+        g1 = (FIXTURE_DIR / "gpu1_vbios_backup.rom").read_bytes()
+        p0, _ = mod.build_payload(g0, 100, "88.00.8D.00.08")
+        p1, _ = mod.build_payload(g1, 100, "88.00.4F.00.04")
+        self.assertEqual(len(p0), 339968)
+        self.assertEqual(len(p1), 327680)
+        self.assertEqual(mod.hashlib.sha256(p0).hexdigest(),
+                         "0e85df69ffbe1a830e09b823bd4c5e367335899e2988e30d95efe18019eab85a")
+        self.assertEqual(mod.hashlib.sha256(p1).hexdigest(),
+                         "e6cbc1438cc42c06fc084406b79171635b55c0218bdc08d2be8bdc87638efdb9")
+        ref1 = FIXTURE_DIR / "undervolt_payloads" / "vfe_plus100.bin"
+        if ref1.is_file():
+            self.assertEqual(p1, ref1.read_bytes())
+
+    @unittest.skipUnless(HAVE_FIXTURES, "offline VBIOS/payload fixtures not present")
+    def test_arbitrary_offsets_both_tested_vbios(self):
+        mod = self.mod
+        cases = [("gpu0_vbios_backup.rom", "88.00.8D.00.08", "_gpu0"),
+                 ("gpu1_vbios_backup.rom", "88.00.4F.00.04", "")]
+        offsets = [20, 73, 100, 137, 200, 299, 300, 420, 500]
+        for rom_name, vbios, suffix in cases:
+            blob = (FIXTURE_DIR / rom_name).read_bytes()
+            for off in offsets:
+                with self.subTest(rom=rom_name, offset=off):
+                    payload, info = mod.build_payload(blob, off, vbios)
+                    self.assertEqual(len(payload), len(blob) - 0xA00)
+                    self.assertEqual(info["dump_vbios"], vbios)
+                    self.assertEqual(info["root"], 9)
+                    self.assertEqual(info["slot"], 42)
+                    # payload coordinates (prefix 0xA00 stripped)
+                    self.assertEqual(payload[info["link_off"] - 0xA00], info["slot"])
+                    slot = info["slot_off"] - 0xA00
+                    self.assertEqual(payload[slot:slot + 24], mod.vfe_constant_mhz(24, info["var"], float(off)))
+                    ref = FIXTURE_DIR / "undervolt_payloads" / ("vfe_plus%d%s.bin" % (off, suffix))
+                    if ref.is_file():
+                        self.assertEqual(payload, ref.read_bytes())
+                    # CLI path works for the same arbitrary offset
+                    with tempfile.TemporaryDirectory() as td:
+                        out = Path(td) / "out.bin"
+                        r = subprocess.run([sys.executable, str(GENERATOR),
+                                            "--dump", str(FIXTURE_DIR / rom_name),
+                                            "--vbios", vbios, "--offset", str(off),
+                                            "--output", str(out)], capture_output=True, text=True)
+                        self.assertEqual(r.returncode, 0, r.stderr)
+                        self.assertEqual(out.read_bytes(), payload)
+
     @unittest.skipUnless(HAVE_FIXTURES, "offline VBIOS/payload fixtures not present")
     def test_reference_payloads_byte_identical(self):
         mod = self.mod

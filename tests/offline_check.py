@@ -309,6 +309,14 @@ def test_install_preflight_contract(tmp):
           repr([p.name for p in pdir.glob("*.bin")]))
     check("manifest metadata hash kept for 88.00.8D +200",
           manifest.get(("88.00.8D.00.08", 200, "0"), ("", "", 0))[1].startswith("ecde3955"))
+    check("manifest has uniform +100 hashes/sizes",
+          manifest.get(("88.00.8D.00.08", 100, "0")) ==
+          ("gpu0_vfe_plus100.bin",
+           "0e85df69ffbe1a830e09b823bd4c5e367335899e2988e30d95efe18019eab85a", 339968)
+          and manifest.get(("88.00.4F.00.04", 100, "1")) ==
+          ("gpu1_vfe_plus100.bin",
+           "e6cbc1438cc42c06fc084406b79171635b55c0218bdc08d2be8bdc87638efdb9", 327680),
+          repr(manifest.get(("88.00.8D.00.08", 100, "0"))))
     gpus = [
         {"index": "0", "name": "Tesla V100-PCIE-16GB", "vbios_version": "88.00.8D.00.08",
          "pci.bus_id": "00000000:02:00.0", "uuid": "GPU-aaa"},
@@ -374,22 +382,37 @@ def test_install_preflight_contract(tmp):
                                    "--output", str(out)], capture_output=True, text=True)
         o0 = tmp / "gen0_200.bin"
         o1 = tmp / "gen1_300.bin"
-        o20 = tmp / "gen0_20.bin"
+        o100_0 = tmp / "gen0_100.bin"
+        o100_1 = tmp / "gen1_100.bin"
         r0 = gen_payload(d0, "88.00.8D.00.08", 200, o0)
         r1 = gen_payload(d1, "88.00.4F.00.04", 300, o1)
-        r20 = gen_payload(d0, "88.00.8D.00.08", 20, o20)
+        r100_0 = gen_payload(d0, "88.00.8D.00.08", 100, o100_0)
+        r100_1 = gen_payload(d1, "88.00.4F.00.04", 100, o100_1)
         check("generator builds +200 payload matching manifest hash",
               r0.returncode == 0 and hashlib.sha256(o0.read_bytes()).hexdigest()
               == "ecde395525fd5ec3205f0f239304bdb4b238265ba6599db4c91f9443f5a11f95", r0.stderr)
         check("generator builds +300 payload matching manifest hash",
               r1.returncode == 0 and hashlib.sha256(o1.read_bytes()).hexdigest()
               == "259b65ec9ddee3f833b5ae9c950706a82930df12540e2d075657fcc0bef0e2b0", r1.stderr)
-        check("generator builds conservative +20 payload from own dump",
-              r20.returncode == 0 and o20.stat().st_size == o0.stat().st_size)
+        check("generator builds uniform +100 GPU0 payload matching manifest",
+              r100_0.returncode == 0 and o100_0.stat().st_size == 339968
+              and hashlib.sha256(o100_0.read_bytes()).hexdigest()
+              == "0e85df69ffbe1a830e09b823bd4c5e367335899e2988e30d95efe18019eab85a", r100_0.stderr)
+        check("generator builds uniform +100 GPU1 payload matching manifest",
+              r100_1.returncode == 0 and o100_1.stat().st_size == 327680
+              and hashlib.sha256(o100_1.read_bytes()).hexdigest()
+              == "e6cbc1438cc42c06fc084406b79171635b55c0218bdc08d2be8bdc87638efdb9", r100_1.stderr)
+        check("generator builds explicit lower +20 payload from own dump",
+              gen_payload(d0, "88.00.8D.00.08", 20, tmp / "gen0_20.bin").returncode == 0)
         bad_out = tmp / "gen_bad.bin"
         rb = gen_payload(d0, "88.00.4F.00.04", 200, bad_out)
         check("generator refuses wrong vBIOS mismatch",
               rb.returncode != 0 and not bad_out.exists(), rb.stderr[:200])
+        rc = subprocess.run([sys.executable, str(gen), "--check-dump", str(d0)],
+                            capture_output=True, text=True)
+        check("generator --check-dump validates own dump without writing",
+              rc.returncode == 0 and "PASS" in rc.stdout and "88.00.8D.00.08" in rc.stdout,
+              rc.stdout + rc.stderr)
     else:
         print("SKIP: local v100 backup dumps/generator not present; generator integration skipped")
 
@@ -485,22 +508,36 @@ def test_units_and_install_text():
                   "--uninstall", "--gpu0-payload", "--gpu1-payload", "--force",
                   "--gpu0-dump", "--gpu1-dump", "--gpu2-dump", "--gpu3-dump",
                   "--gpu2-payload", "--gpu3-payload", "--persist", "--fan-discover",
+                  "--offset", "--calibrate", "--soak-seconds", "--max-offset",
                   "v100-fan-max.sh"):
         check("install.sh handles %s" % token, token in inst)
-    check("install.sh conservative defaults +20/+35",
-          "GPU0_OFFSET=20\n" in inst and "GPU1_OFFSET=35\n" in inst
+    check("install.sh uniform default floor +100 for every GPU",
+          "GPU0_OFFSET=100\n" in inst and "GPU1_OFFSET=100\n" in inst
+          and "GPU0_OFFSET=20\n" not in inst and "GPU1_OFFSET=35\n" not in inst
           and "GPU0_OFFSET=200" not in inst and "GPU1_OFFSET=300" not in inst)
     check("install.sh warns vBIOS match does not mean safe offset",
           "matching vBIOS does NOT mean an offset is safe" in inst.lower()
-          or "matching vBIOS does NOT mean an offset is safe" in inst
-          or "A matching vBIOS does NOT mean an offset is safe" in inst)
+          or "matching vBIOS does not mean an offset is safe" in inst.lower()
+          or "matching vBIOS does NOT guarantee" in inst)
+    check("install.sh calibrate flow implemented",
+          "/usr/local/sbin/bee-undervolt calibrate" in inst
+          and 'CAL_ARGS+=(--soak-seconds "$SOAK_SECONDS")' in inst
+          and 'CAL_ARGS+=(--max-offset "$MAX_OFFSET")' in inst
+          and "smart calibration" in inst
+          and inst.index("smart calibration failed") < inst.index("# 6) Verify after apply")
+          and "--calibrate chooses offsets automatically" in inst
+          and "--calibrate requires" in inst)
+    check("install.sh dump helper hints use --check-dump",
+          "--check-dump" in inst and "nvcc" in inst
+          and "nvflash --save" in inst and "/sys/bus/pci/devices/<BDF>/rom" in inst)
     check("install.sh try-before-boot default",
           "TRY ONLY (current boot; reboot restores stock)" in inst
           and "systemctl disable \"${BOOT_UNITS[@]}\"" in inst
           and "TRY SUCCESSFUL - CURRENT BOOT ONLY (boot persistence DISABLED)" in inst)
     check("install.sh persist enable only after verify/stress",
           inst.index("# 6) Verify after apply") < inst.index("# 7) Only after success")
-          and inst.index("# 7) Only after success") < inst.index("systemctl enable \"${BOOT_UNITS[@]}\""))
+          and inst.index("# 7) Only after success") < inst.index("/usr/local/sbin/bee-undervolt persist")
+          and "systemctl enable \"${BOOT_UNITS[@]}\"" not in inst)
     check("install.sh rejects --no-apply --persist",
           '[ "$APPLY_NOW" != 1 ] && [ "$PERSIST" = 1 ]' in inst)
     check("install.sh preflights vBIOS before installing anything",
@@ -517,7 +554,7 @@ def test_units_and_install_text():
           'cp -f "$REPO_DIR"/payloads/*' not in inst
           and "install -m 0644 \"$REPO_DIR/payloads/manifest.tsv\"" in inst)
     check("install.sh fail-closed message when no payload",
-          "UnderVolta does not" in inst and "Never reuse another card's firmware payload" in inst)
+          "UnderVolta does not" in inst and "Never reuse another card's" in inst)
     try:
         pre = inst.split("<<'PY'\n", 1)[1].split("\nPY\nthen", 1)[0]
         compile(pre, "install.sh:preflight", "exec")
@@ -526,10 +563,14 @@ def test_units_and_install_text():
         check("install.sh preflight Python compiles", False, str(err))
     usage_txt = inst.split("usage() {", 1)[1].split("cat <<'EOF'\n", 1)[1].split("\nEOF", 1)[0]
     check("install.sh usage has no leaked shell line", "set -euo" not in usage_txt and "Options:" in usage_txt)
-    check("install.sh usage documents no shipped binaries + conservative offsets",
+    check("install.sh usage documents no shipped binaries + uniform +100 floor",
           "No modified NVIDIA firmware binaries are shipped" in usage_txt
-          and "+20 GPU0" in usage_txt and "+35 GPU1" in usage_txt
+          and "UNIFORM +100" in usage_txt and "+100" in usage_txt
+          and "+20 GPU0" not in usage_txt and "+35 GPU1" not in usage_txt
           and "TRY" in usage_txt and "--persist" in usage_txt)
+    check("install.sh usage documents calibrate + dump check helper",
+          all(t in usage_txt for t in ("--calibrate", "--soak-seconds", "--max-offset",
+                                       "--offset", "--check-dump", "NVFlash", "sysfs")))
     # No hardcoded GPU UUIDs or specific BDF assumptions in runtime files.
     import re as _re
     uuid_re = _re.compile(r"\bGPU-[0-9a-fA-F]{8}-[0-9a-fA-F-]{8,}")
@@ -618,10 +659,47 @@ def test_shell(bash, tmp):
     r = subprocess.run([bash, str(INSTALL), "--gpu1-dump"], capture_output=True, text=True)
     check("install.sh missing dump value fails cleanly",
           r.returncode == 1 and "requires a value" in r.stderr, r.stderr)
+    r = subprocess.run([bash, str(INSTALL), "--soak-seconds", "30"], capture_output=True, text=True)
+    check("install.sh --soak-seconds requires --calibrate",
+          r.returncode == 1 and "requires --calibrate" in r.stderr, r.stderr)
+    r = subprocess.run([bash, str(INSTALL), "--max-offset", "300"], capture_output=True, text=True)
+    check("install.sh --max-offset requires --calibrate",
+          r.returncode == 1 and "requires --calibrate" in r.stderr, r.stderr)
+    r = subprocess.run([bash, str(INSTALL), "--calibrate", "--no-apply"], capture_output=True, text=True)
+    check("install.sh rejects --calibrate --no-apply",
+          r.returncode == 1 and "cannot combine with --no-apply" in r.stderr, r.stderr)
+    r = subprocess.run([bash, str(INSTALL), "--calibrate", "--offset", "150"], capture_output=True, text=True)
+    check("install.sh rejects --calibrate with explicit offset",
+          r.returncode == 1 and "do not combine" in r.stderr, r.stderr)
+    r = subprocess.run([bash, str(INSTALL), "--calibrate", "--gpu0-offset", "100"], capture_output=True, text=True)
+    check("install.sh rejects --calibrate with --gpu0-offset",
+          r.returncode == 1 and "do not combine" in r.stderr, r.stderr)
+    r = subprocess.run([bash, str(INSTALL), "--calibrate", "--max-offset", "50"], capture_output=True, text=True)
+    check("install.sh rejects --max-offset below +100 floor",
+          r.returncode == 1 and "must be >= 100" in r.stderr, r.stderr)
+    r = subprocess.run([bash, str(INSTALL), "--calibrate", "--max-offset", "501"], capture_output=True, text=True)
+    check("install.sh rejects --max-offset above hard max 500",
+          r.returncode == 1 and "<= 500" in r.stderr, r.stderr)
+    r = subprocess.run([bash, str(INSTALL), "--calibrate", "--max-offset", "abc"], capture_output=True, text=True)
+    check("install.sh rejects non-integer --max-offset",
+          r.returncode == 1 and "positive integer" in r.stderr, r.stderr)
+    r = subprocess.run([bash, str(INSTALL), "--calibrate", "--soak-seconds", "-5"], capture_output=True, text=True)
+    check("install.sh rejects negative --soak-seconds",
+          r.returncode == 1 and "non-negative" in r.stderr, r.stderr)
+    r = subprocess.run([bash, str(INSTALL), "--calibrate", "--gpu0-payload", "x.bin"], capture_output=True, text=True)
+    check("install.sh rejects --calibrate with explicit payload",
+          r.returncode == 1 and "not --gpu0-payload" in r.stderr, r.stderr)
+    r = subprocess.run([bash, str(INSTALL), "--offset", "0"], capture_output=True, text=True)
+    check("install.sh rejects non-positive --offset",
+          r.returncode == 1 and "positive integer" in r.stderr, r.stderr)
+    r = subprocess.run([bash, str(INSTALL), "--offset", "abc"], capture_output=True, text=True)
+    check("install.sh rejects non-integer --offset",
+          r.returncode == 1 and "positive integer" in r.stderr, r.stderr)
     r = subprocess.run([bash, str(INSTALL), "--help"], capture_output=True, text=True)
-    check("install.sh help documents try/persist/dumps/conservative offsets",
+    check("install.sh help documents try/persist/dumps/uniform +100/calibrate",
           all(t in r.stdout for t in ("--gpu0-dump", "--gpu1-dump", "--persist", "--fan-discover",
-                                     "TRY-BEFORE-BOOT", "+20 GPU0", "+35 GPU1")))
+                                     "TRY-BEFORE-BOOT", "UNIFORM +100", "--calibrate",
+                                     "--soak-seconds", "--max-offset", "--check-dump")))
     if hasattr(os, "geteuid") and os.geteuid() != 0:
         r = subprocess.run([bash, str(INSTALL), "--no-apply"], capture_output=True, text=True)
         check("install.sh requires root", r.returncode == 1 and "root" in r.stderr, r.stderr)

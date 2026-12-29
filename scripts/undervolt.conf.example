@@ -2,17 +2,18 @@
 # BDFs and payload paths below are example values: install.sh / autoconfig
 # overwrites them with the GPUs actually present (up to 4, GPU0..GPU3) and
 # payloads generated locally from your own vBIOS dump (none are shipped).
-# Defaults are conservative offsets (+20 GPU0, +35 GPU1+); matching a vBIOS
-# does NOT make an offset safe for your silicon. Raise only after verify,
-# stress and soak.
+# Default floor is a SINGLE UNIFORM +100 for every GPU (GPU0..GPU3): GPU numbering
+# says nothing about silicon. Matching a vBIOS does NOT make an offset safe for
+# your silicon. Verify + stress + soak, or use `sudo bee-undervolt calibrate`
+# for a smart per-GPU offset search; lower/raise only with explicit overrides.
 GPU0_BDF=0000:02:00.0
-GPU0_PAYLOAD=/etc/v100/gpu0_vfe_plus20.bin
+GPU0_PAYLOAD=/etc/v100/gpu0_vfe_plus100.bin
 GPU1_BDF=0000:03:00.0
-GPU1_PAYLOAD=/etc/v100/gpu1_vfe_plus35.bin
+GPU1_PAYLOAD=/etc/v100/gpu1_vfe_plus100.bin
 # GPU2_BDF=0000:04:00.0
-# GPU2_PAYLOAD=/etc/v100/gpu2_vfe_plus35.bin
+# GPU2_PAYLOAD=/etc/v100/gpu2_vfe_plus100.bin
 # GPU3_BDF=0000:05:00.0
-# GPU3_PAYLOAD=/etc/v100/gpu3_vfe_plus35.bin
+# GPU3_PAYLOAD=/etc/v100/gpu3_vfe_plus100.bin
 
 # Safety envelope
 POWER_CAP_W=200

@@ -362,7 +362,7 @@ def make_gpu():
     c = Canvas(1600, 1000, grid=True)
     c.header("Tesla V100, undervolted",
              "Same 1380 MHz clock. Less power. No flash writes.",
-             [("NO FLASH WRITES", GREEN), ("NO SHIPPED PAYLOADS", BLUE), ("START +20 / +35", AMBER)],
+             [("NO FLASH WRITES", GREEN), ("NO SHIPPED PAYLOADS", BLUE), ("DEFAULT +100", AMBER)],
              title_size=60)
 
     # ---------------- left illustration card ----------------
@@ -499,7 +499,7 @@ def make_gpu():
         ("RAM-ONLY VBIOS OVERRIDE", BLUE, icon_chip,
          "Build a payload from your own vBIOS dump (none is shipped), then load it into the driver's RAM registry (vbios=). Lower voltage at the same 1380 MHz clock."),
         ("HBM STAYS STOCK 877 MHz", GREEN, icon_db,
-         "Only the VFE table is edited. HBM clock (877 MHz), timings and ECC are untouched. Start at +20 / +35: vBIOS match does not make an offset safe on every card."),
+         "Only the VFE table is edited. HBM stays 877 MHz. Default +100; +300 was a short test only: our GPU1 failed a 300 s soak (Xid 172/48)."),
         ("ECC + GUARD", AMBER, icon_shield,
          "Opt-in boot units (persist) watch the cards: 100 ms ECC watcher, 2 s thermal/Xid telemetry, emergency latch + snapshot, independent deadman timer."),
     ]
@@ -518,8 +518,8 @@ def make_gpu():
     c.rrect(60, by, 1480, 88, fill=(15, 29, 50), outline=BORDER, r=18)
     stats = [
         ("TEST BOX", "2x V100-PCIE-16GB (our 2 cards)", BLUE),
-        ("START OFFSETS", "GPU0 +20  /  GPU1 +35", GREEN),
-        ("OUR RESULT AT +300", "-22.1%  /  -20.2%", AMBER),
+        ("DEFAULT OFFSET", "+100 for every GPU", GREEN),
+        ("SHORT +300: GPU1 FAILED 300 s SOAK", "-22.1% / -20.2% (short test)", AMBER),
         ("ROLLBACK", "reboot restores stock", PURPLE),
     ]
     for i, (lab, desc, col) in enumerate(stats):
@@ -558,11 +558,11 @@ def make_install_flow():
 
     steps = [
         ("1", "Detect GPUs + vBIOS", "Check root, driver, idle GPUs, Python and nvcc. Read each V100 vBIOS + BDF.", BLUE, icon_chip, "PRE-FLIGHT"),
-        ("2", "Build your payload", "Run tools/build_vfe_payload.py on your own vBIOS dump; no firmware is shipped.", GREEN, icon_doc, "OWN VBIOS"),
+        ("2", "Build your payload", "Run build_vfe_payload.py on your own dump (tools/); no firmware shipped.", GREEN, icon_doc, "OWN VBIOS"),
         ("3", "Build tools", "Compile bee_gpu_stress with nvcc -O3 -arch=sm_70.", BLUE, icon_gear, "NVCC"),
         ("4", "Save stock hashes", "Record deterministic TC, FP64 and HBM hashes per GPU UUID.", PURPLE, icon_db, "REFERENCE"),
-        ("5", "Try RAM override", "Apply for this boot only. Persistent units stay off until persist.", AMBER, icon_bolt, "TRY ONLY"),
-        ("6", "Verify + stress", "Compare hashes with stock; run 30 s hard stress now, soak 60-300 s.", GREEN, icon_shield, "HARD GATE"),
+        ("5", "Try RAM override", "Apply at uniform +100 (same for every GPU) for this boot only.", AMBER, icon_bolt, "TRY +100"),
+        ("6", "Calibrate + stress", "Quick probes, plateau/fault stop, 30 backoff, 300 s soak default.", GREEN, icon_shield, "CALIBRATE"),
         ("7", "Persist when proven", "Run bee-undervolt persist (or install.sh --persist) to enable boot units.", AMBER, icon_lock, "OPT-IN"),
     ]
     x0, cw, gap = 75, 190, 20
@@ -602,7 +602,7 @@ def make_install_flow():
     icon_chip(c, 850, iy + 46, 19, AMBER)
     c.text(886, iy + 24, "Before you start", 22, "bold", AMBER)
     c.paragraph(836, iy + 68,
-                "Python3, systemd, NVIDIA driver, CUDA (nvcc), root, idle GPUs. Start low: +20 GPU0 / +35 GPU1. A vBIOS match alone does not make an offset safe.",
+                "Python3, systemd, NVIDIA driver, CUDA (nvcc), root, idle GPUs. Default +100; run --calibrate (300 s soak default). +300 was short-test only: GPU1 failed a 300 s soak.",
                 668, size=15, kind="regular", fill=TEXT, lh=22)
 
     c.footer()
@@ -749,7 +749,7 @@ def make_stress_matrix():
     x2, y2, w2, h2 = 840, 190, 700, 310
     c.rrect(x2, y2, w2, h2, fill=CARD, outline=BORDER, r=20)
     c.text(x2 + 24, y2 + 18, "2. Safety envelope", 25, "bold", TEXT)
-    c.text(x2 + 24, y2 + 54, "Always enforced; start at +20 GPU0 / +35 GPU1 and soak first.", 15.5, "regular", MUTED)
+    c.text(x2 + 24, y2 + 54, "Always enforced; default +100, calibrate, 300 s soak.", 15.5, "regular", MUTED)
     safety = [
         ("ECC ON", GREEN, "corrected & uncorrected watched"),
         ("200 W CAP", BLUE, "configured power limit"),

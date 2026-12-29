@@ -195,7 +195,20 @@ class BeeUndervoltTests(unittest.TestCase):
         self.assertEqual(out["GPU1_PAYLOAD"], "/etc/v100/gpu1_vfe_plus300.bin")
         self.assertNotIn("GPU2_BDF", out)
         self.assertNotIn("GPU2_PAYLOAD", out)
+        self.assertNotIn("GPU2_OFFSET", out)
         self.assertNotIn("GPU3_BDF", out)
+        # GPUx_OFFSET lines are rendered and stale slots removed
+        lines["GPU0_OFFSET"] = "100"
+        lines["GPU1_OFFSET"] = "150"
+        lines["GPU2_OFFSET"] = "999"
+        text = mod.render_conf(lines, 2, "2026-01-01T00:00:00Z")
+        out = mod.parse_conf_template(text)
+        self.assertEqual(out["GPU0_OFFSET"], "100")
+        self.assertEqual(out["GPU1_OFFSET"], "150")
+        self.assertNotIn("GPU2_OFFSET", out)
+        keys = [ln.split("=", 1)[0] for ln in text.splitlines() if "=" in ln]
+        self.assertLess(keys.index("GPU0_PAYLOAD"), keys.index("GPU0_OFFSET"))
+        self.assertLess(keys.index("GPU0_OFFSET"), keys.index("GPU1_BDF"))
         self.assertEqual(out["POWER_CAP_W"], "200")
         self.assertEqual(out["SM_CLOCK_LOCK"], "1380,1380")
         self.assertEqual(out["CUSTOM_KEY"], "value")
@@ -282,12 +295,15 @@ class BeeUndervoltTests(unittest.TestCase):
 
     def test_parser_conservative_defaults_and_flags(self):
         mod = self.mod
-        self.assertEqual(mod.DEFAULT_GPU0_OFFSET, 20)
-        self.assertEqual(mod.DEFAULT_GPU1_OFFSET, 35)
+        # round 3: uniform default floor +100 for every GPU (GPU numbering says nothing about silicon)
+        self.assertEqual(mod.DEFAULT_GPU0_OFFSET, 100)
+        self.assertEqual(mod.DEFAULT_GPU1_OFFSET, 100)
+        self.assertEqual(mod.CALIBRATE_DEFAULT_START, 100)
+        self.assertEqual(mod.CALIBRATE_DEFAULT_MAX, 300)
         ap = mod.build_parser()
         a = ap.parse_args(["autoconfig"])
-        self.assertEqual(a.gpu0_offset, 20)
-        self.assertEqual(a.gpu1_offset, 35)
+        self.assertEqual(a.gpu0_offset, 100)
+        self.assertEqual(a.gpu1_offset, 100)
         self.assertEqual(a.gpu0_payload, "")
         self.assertEqual(a.gpu0_dump, "")
         self.assertEqual(a.gpu1_dump, "")
@@ -305,6 +321,25 @@ class BeeUndervoltTests(unittest.TestCase):
         self.assertEqual(mod.PERSIST_UNITS, [
             "v100-vfe-undervolt.service", "v100-dual-protection.service",
             "v100-dual-health.service", "v100-deadman.timer"])
+        # calibrate parser defaults and options
+        a = ap.parse_args(["calibrate"])
+        self.assertIs(a.func, mod.cmd_calibrate)
+        self.assertEqual(a.start_offset, 100)
+        self.assertEqual(a.max_offset, 300)
+        self.assertEqual(a.step, 50)
+        self.assertEqual(a.probe_seconds, 8.0)
+        self.assertEqual(a.soak_seconds, 300.0)
+        self.assertEqual(a.backoff, 30)
+        self.assertEqual(a.plateau_w, 2.5)
+        self.assertFalse(a.dry_run)
+        a = ap.parse_args(["calibrate", "--start-offset", "120", "--max-offset", "450",
+                           "--step", "75", "--probe-seconds", "5", "--soak-seconds", "300",
+                           "--backoff", "25", "--plateau-w", "3", "--dry-run",
+                           "--gpu0-dump", "d0.rom", "--gpu1-dump", "d1.rom"])
+        self.assertEqual((a.start_offset, a.max_offset, a.step, a.probe_seconds, a.soak_seconds),
+                         (120, 450, 75, 5.0, 300.0))
+        self.assertEqual((a.backoff, a.plateau_w, a.dry_run), (25, 3.0, True))
+        self.assertEqual((a.gpu0_dump, a.gpu1_dump), ("d0.rom", "d1.rom"))
 
     def test_plan_payloads_fail_closed_without_shipped_bins(self):
         mod = self.mod
@@ -463,6 +498,297 @@ class BeeUndervoltTests(unittest.TestCase):
                 self.assertIn("payload missing", buf.getvalue())
             finally:
                 mod.CONF, mod.need_root, mod.run = old_conf, old_root, old_run
+
+    # ---- round 3: calibrate decision logic (pure, mocked outcomes) ----
+
+    @staticmethod
+    def _ok_gpu(power=100.0, temp=60.0):
+        return {"ok": True, "faults": [], "max_temp": temp, "max_power": power}
+
+    @staticmethod
+    def _fail_gpu(msg="verify MISMATCH mem_hash", power=100.0, temp=60.0):
+        return {"ok": False, "faults": [msg], "max_temp": temp, "max_power": power}
+
+    def _probe_result(self, gpus, latched=False, global_fault=None):
+        ok = not latched and not global_fault and all(r["ok"] for r in gpus.values())
+        return {"ok": ok, "latched": latched, "global_fault": global_fault, "gpus": gpus}
+
+    def test_calibration_candidates(self):
+        mod = self.mod
+        self.assertEqual(mod.calibration_candidates(100, 300, 50), [100, 150, 200, 250, 300])
+        self.assertEqual(mod.calibration_candidates(100, 300, 75), [100, 175, 250])
+        self.assertEqual(mod.calibration_candidates(100, 100, 50), [100])
+        self.assertEqual(mod.calibration_candidates(100, 99, 50), [])
+        self.assertEqual(mod.calibration_candidates(100, 300, 0), [])
+
+    def test_calibrate_all_pass_reaches_max(self):
+        mod = self.mod
+        apply_calls = []
+        probe_calls = []
+        logs = []
+        powers = [100.0, 95.0, 90.0, 85.0, 80.0]
+        seq = iter(powers)
+
+        def apply_fn(offsets):
+            apply_calls.append(dict(offsets))
+            return True
+
+        def probe_fn(offsets, seconds, is_soak):
+            probe_calls.append((dict(offsets), seconds, is_soak))
+            p = next(seq)
+            return self._probe_result({i: self._ok_gpu(p) for i in offsets})
+
+        res = mod.run_calibration([0, 1], 100, 300, 50, 8.0, 0.0,
+                                  apply_fn=apply_fn, probe_fn=probe_fn, log_fn=logs.append)
+        self.assertTrue(res["ok"])
+        self.assertFalse(res["aborted"])
+        self.assertEqual(res["chosen"], {0: 270, 1: 270})
+        self.assertEqual(len(res["steps"]), 5)
+        self.assertEqual([c["offsets"] for c in res["steps"]],
+                         [{0: 100, 1: 100}, {0: 150, 1: 150}, {0: 200, 1: 200},
+                          {0: 250, 1: 250}, {0: 300, 1: 300}])
+        # 5 candidate applies + 1 final apply of chosen offsets
+        self.assertEqual(len(apply_calls), 6)
+        self.assertEqual(apply_calls[-1], {0: 270, 1: 270})
+        self.assertFalse(any(c[2] for c in probe_calls))
+        self.assertTrue(any("probe step 1 start" in x for x in logs))
+        self.assertTrue(any("calibrate OK" in x for x in logs))
+        self.assertTrue(all(s["status"] == "reached_max" for s in res["states"].values()))
+
+    def test_calibrate_plateau_stops_early(self):
+        mod = self.mod
+        apply_calls = []
+        probe_calls = []
+        logs = []
+        # gains: 100->97 = 3.0W (>= 2.5 continue), 97->96 = 1.0W (< 2.5 plateau)
+        powers = iter([100.0, 97.0, 96.0])
+
+        def apply_fn(offsets):
+            apply_calls.append(dict(offsets))
+            return True
+
+        def probe_fn(offsets, seconds, is_soak):
+            probe_calls.append(dict(offsets))
+            p = next(powers)
+            return self._probe_result({i: self._ok_gpu(p) for i in offsets})
+
+        res = mod.run_calibration([0, 1], 100, 300, 50, 8.0, 0.0,
+                                  apply_fn=apply_fn, probe_fn=probe_fn, log_fn=logs.append)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["chosen"], {0: 170, 1: 170})
+        self.assertEqual(len(res["steps"]), 3)
+        self.assertEqual(len(probe_calls), 3)
+        self.assertEqual(len(apply_calls), 4)
+        self.assertTrue(all(s["status"] == "plateau" for s in res["states"].values()))
+        self.assertTrue(any("plateau" in x.lower() for x in logs))
+
+    def test_calibrate_fault_backs_off_per_gpu(self):
+        mod = self.mod
+        apply_calls = []
+        logs = []
+        outcomes = [
+            {0: self._ok_gpu(100.0), 1: self._ok_gpu(100.0)},
+            {0: self._ok_gpu(96.0), 1: self._ok_gpu(96.0)},
+            {0: self._fail_gpu("verify MISMATCH mem_hash"), 1: self._ok_gpu(92.0)},
+            {1: self._ok_gpu(88.0)},
+            {1: self._ok_gpu(84.0)},
+        ]
+        it = iter(outcomes)
+
+        def apply_fn(offsets):
+            apply_calls.append(dict(offsets))
+            return True
+
+        def probe_fn(offsets, seconds, is_soak):
+            return self._probe_result(next(it))
+
+        res = mod.run_calibration([0, 1], 100, 300, 50, 8.0, 0.0, backoff=30,
+                                  apply_fn=apply_fn, probe_fn=probe_fn, log_fn=logs.append)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["chosen"], {0: 120, 1: 270})
+        self.assertEqual(res["states"][0]["status"], "fault_backoff")
+        self.assertEqual(res["states"][0]["last_good"], 150)
+        self.assertEqual(res["states"][1]["status"], "reached_max")
+        # step 4 applied GPU0 at its backed-off chosen offset, not the failed +200
+        self.assertEqual(apply_calls[3], {0: 120, 1: 250})
+        self.assertEqual(apply_calls[-1], {0: 120, 1: 270})
+        self.assertTrue(any("backed off 30" in x for x in logs))
+
+    def test_calibrate_floor_failure_aborts(self):
+        mod = self.mod
+        apply_calls = []
+        probe_calls = []
+        outcomes = [
+            {0: self._fail_gpu("verify MISMATCH tc_hash"), 1: self._ok_gpu(100.0)},
+        ]
+        it = iter(outcomes)
+
+        def apply_fn(offsets):
+            apply_calls.append(dict(offsets))
+            return True
+
+        def probe_fn(offsets, seconds, is_soak):
+            probe_calls.append(dict(offsets))
+            return self._probe_result(next(it))
+
+        res = mod.run_calibration([0, 1], 100, 300, 50, 8.0, 60.0,
+                                  apply_fn=apply_fn, probe_fn=probe_fn)
+        self.assertFalse(res["ok"])
+        self.assertTrue(res["aborted"])
+        self.assertIn("start offset +100", res["reason"])
+        self.assertEqual(res["states"][0]["status"], "failed_floor")
+        self.assertIsNone(res["states"][0]["chosen"])
+        self.assertEqual(len(apply_calls), 1)
+        self.assertEqual(len(probe_calls), 1)
+        self.assertIsNone(res["soak"])
+
+    def test_calibrate_latch_and_apply_failure_abort(self):
+        mod = self.mod
+        apply_calls = []
+
+        def apply_fn(offsets):
+            apply_calls.append(dict(offsets))
+            return True
+
+        def probe_latched(offsets, seconds, is_soak):
+            return self._probe_result({i: self._fail_gpu("guard emergency latch present") for i in offsets},
+                                      latched=True)
+
+        res = mod.run_calibration([0], 100, 300, 50, 8.0, 60.0,
+                                  apply_fn=apply_fn, probe_fn=probe_latched)
+        self.assertFalse(res["ok"])
+        self.assertTrue(res["latched"])
+        self.assertIn("emergency latch", res["reason"])
+        self.assertEqual(len(apply_calls), 1)
+
+        def probe_ok(offsets, seconds, is_soak):
+            return self._probe_result({i: self._ok_gpu(100.0) for i in offsets})
+
+        res = mod.run_calibration([0], 100, 300, 50, 8.0, 0.0,
+                                  apply_fn=lambda offs: False, probe_fn=probe_ok)
+        self.assertFalse(res["ok"])
+        self.assertIn("apply failed", res["reason"])
+        self.assertEqual(res["probes"], 0)
+
+    def test_calibrate_soak_failure_backs_off_and_retries(self):
+        mod = self.mod
+        apply_calls = []
+        probe_calls = []
+        quick = iter([100.0, 95.0, 90.0])
+        soak = iter([
+            {0: self._fail_gpu("temp 80.0C >= 79.0C"), 1: self._ok_gpu(90.0)},
+            {0: self._ok_gpu(90.0), 1: self._ok_gpu(90.0)},
+        ])
+
+        def apply_fn(offsets):
+            apply_calls.append(dict(offsets))
+            return True
+
+        def probe_fn(offsets, seconds, is_soak):
+            probe_calls.append((dict(offsets), is_soak))
+            if is_soak:
+                return self._probe_result(next(soak))
+            p = next(quick)
+            return self._probe_result({i: self._ok_gpu(p) for i in offsets})
+
+        res = mod.run_calibration([0, 1], 100, 200, 50, 8.0, 60.0, backoff=30,
+                                  apply_fn=apply_fn, probe_fn=probe_fn)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["chosen"], {0: 140, 1: 170})
+        self.assertEqual(res["states"][0]["status"], "soak_backoff")
+        self.assertEqual(res["states"][1]["chosen"], 170)
+        # quick candidate applies (3) + final apply + one backoff apply
+        self.assertEqual(len(apply_calls), 5)
+        self.assertEqual(apply_calls[3], {0: 170, 1: 170})
+        self.assertEqual(apply_calls[4], {0: 140, 1: 170})
+        self.assertEqual(len(probe_calls), 5)
+        self.assertEqual(probe_calls[3], ({0: 170, 1: 170}, True))
+        self.assertEqual(probe_calls[4], ({0: 140, 1: 170}, True))
+
+    def test_calibrate_soak_failure_at_floor_aborts(self):
+        mod = self.mod
+        soak = iter([{0: self._fail_gpu("stress report failure (mem): mem_errors=1")}])
+
+        def apply_fn(offsets):
+            return True
+
+        def probe_fn(offsets, seconds, is_soak):
+            if is_soak:
+                return self._probe_result(next(soak))
+            return self._probe_result({0: self._ok_gpu(100.0)})
+
+        res = mod.run_calibration([0], 100, 100, 50, 8.0, 60.0,
+                                  apply_fn=apply_fn, probe_fn=probe_fn)
+        self.assertFalse(res["ok"])
+        self.assertTrue(res["aborted"])
+        self.assertIn("soak failed after backoff", res["reason"])
+        self.assertEqual(res["states"][0]["chosen"], 100)
+
+    def test_calibrate_thermal_and_power_plateaus(self):
+        mod = self.mod
+        def run_one(gpu_res, **kw):
+            return mod.run_calibration(
+                [0], 100, 300, 50, 8.0, 0.0,
+                apply_fn=lambda offs: True,
+                probe_fn=lambda offs, sec, soak: self._probe_result({0: gpu_res}),
+                **kw)
+        res = run_one(self._ok_gpu(power=180.0, temp=72.0), temp_limit=70.0)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["chosen"], {0: 100})
+        self.assertEqual(res["states"][0]["status"], "plateau_thermal")
+        self.assertEqual(len(res["steps"]), 1)
+        res = run_one(self._ok_gpu(power=195.0, temp=60.0), power_limit=194.0)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["chosen"], {0: 100})
+        self.assertEqual(res["states"][0]["status"], "plateau_power")
+        self.assertEqual(len(res["steps"]), 1)
+
+    def test_calibrate_interrupt_and_rollback_targets(self):
+        mod = self.mod
+        probes = [self._probe_result({0: self._ok_gpu(100.0), 1: self._ok_gpu(100.0)})]
+        calls = {"n": 0}
+
+        def probe_fn(offsets, seconds, is_soak):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return probes[0]
+            raise KeyboardInterrupt()
+
+        res = mod.run_calibration([0, 1], 100, 300, 50, 8.0, 0.0,
+                                  apply_fn=lambda offs: True, probe_fn=probe_fn)
+        self.assertFalse(res["ok"])
+        self.assertTrue(res["interrupted"])
+        self.assertEqual(res["chosen"], {})
+        self.assertEqual(mod.rollback_targets(res["states"]), {0: 100, 1: 100})
+        # rollback_targets returns None if any GPU never passed a probe
+        states = {0: {"last_good": 150, "chosen": 170}, 1: {"last_good": None, "chosen": None}}
+        self.assertIsNone(mod.rollback_targets(states))
+        states = {0: {"last_good": 100, "chosen": 120}}
+        self.assertEqual(mod.rollback_targets(states), {0: 100})
+
+    def test_calibrate_cli_dry_run_and_validation(self):
+        # dry-run works unprivileged, makes no changes and prints the planned steps
+        r = subprocess.run([sys.executable, str(SCRIPT), "calibrate", "--dry-run"],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("calibrate dry-run: plan only, no changes will be made", r.stdout)
+        self.assertIn("start=+100 max=+300 step=+50 probe=8.0s soak=300.0s backoff=30", r.stdout)
+        self.assertIn("+100, +150, +200, +250, +300", r.stdout)
+        self.assertIn("dry-run complete; nothing changed", r.stdout)
+        r = subprocess.run([sys.executable, str(SCRIPT), "calibrate", "--dry-run",
+                            "--max-offset", "450", "--step", "75"],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("+100, +175, +250, +325, +400", r.stdout)
+        # validation errors return 2 before root/GPU checks
+        for argv in (["--start-offset", "0"], ["--max-offset", "501"],
+                     ["--start-offset", "200", "--max-offset", "150"],
+                     ["--step", "0"], ["--probe-seconds", "0"], ["--soak-seconds", "-1"],
+                     ["--backoff", "-1"], ["--plateau-w", "-1"]):
+            r = subprocess.run([sys.executable, str(SCRIPT), "calibrate", "--dry-run"] + argv,
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode, 2, "%s should fail validation" % argv)
+            self.assertIn("calibrate: error:", r.stderr)
 
 
 if __name__ == "__main__":

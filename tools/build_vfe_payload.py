@@ -461,17 +461,155 @@ def positive_offset(text):
     return value
 
 
+def inspect_dump(blob, requested_vbios=None):
+    """Inspect a dump without writing anything (used by --check-dump).
+
+    Always returns a dict with size/sha256/vbios/PCI IDs/layout status; `ok` is
+    True only when the layout is a supported V100 layout and (if requested)
+    requested_vbios matches the dump's own version string.
+    """
+    info = {
+        "size": len(blob),
+        "sha256": hashlib.sha256(blob).hexdigest(),
+        "vbios": None,
+        "requested_vbios": (str(requested_vbios).strip().upper() if requested_vbios is not None else None),
+        "vendor": None, "device": None, "npds_device": None, "trailers": None,
+        "layout_ok": False, "layout_error": None,
+        "vfe": None, "base": None, "count": None, "esize": None,
+        "root": None, "root_off": None, "slot": None, "slot_off": None,
+        "clock_entry": None, "clock_mhz": None,
+        "vbios_match": None, "error": None, "ok": False,
+    }
+    # Best-effort PCI/version detection even if the full layout is unsupported.
+    try:
+        images = scan_images(blob)
+        legacies = [im for im in images
+                    if im["kind"] == "pcir" and im["vendor"] == 0x10DE and im["type"] == 0x00]
+        if len(legacies) == 1:
+            leg = legacies[0]
+            info["vendor"] = leg["vendor"]
+            info["device"] = leg["device"]
+            for im in images:
+                if im["kind"] == "npds" and im["type"] == 0xE0 and im["vendor"] == 0x10DE:
+                    info["npds_device"] = im["device"]
+                    break
+            info["trailers"] = sum(1 for im in images if im["kind"] == "npds" and im["type"] == 0x70)
+            hits = VERSION_RE.findall(blob[leg["start"]:leg["end"]])
+            versions = sorted(set(h.decode("ascii").upper() for h in hits))
+            if len(versions) == 1:
+                info["vbios"] = versions[0]
+    except PayloadError:
+        pass
+    if info["vbios"] is None:
+        hits = VERSION_RE.findall(blob)
+        versions = sorted(set(h.decode("ascii").upper() for h in hits))
+        if len(versions) == 1:
+            info["vbios"] = versions[0]
+    try:
+        layout = analyze_dump(blob, None)
+    except PayloadError as err:
+        info["layout_error"] = str(err)
+        info["error"] = str(err)
+        return info
+    info["layout_ok"] = True
+    info["vbios"] = layout["dump_vbios"]
+    info["vendor"] = layout["legacy"]["vendor"]
+    info["device"] = layout["legacy"]["device"]
+    info["npds_device"] = layout["data"][0]["device"]
+    info["trailers"] = len(layout["trailer"])
+    info["vfe"] = layout["vfe"]
+    info["base"] = layout["base"]
+    info["count"] = layout["count"]
+    info["esize"] = layout["esize"]
+    info["root"] = layout["root"]
+    info["root_off"] = layout["root_off"]
+    info["slot"] = layout["slot"]
+    info["slot_off"] = layout["slot_off"]
+    info["clock_entry"] = layout["gpc_clock_entry"]["index"]
+    info["clock_mhz"] = layout["gpc_clock_entry"]["mhz"]
+    if info["requested_vbios"] is not None:
+        info["vbios_match"] = (info["requested_vbios"] == info["vbios"])
+        if not info["vbios_match"]:
+            info["error"] = ("dump vBIOS %s does not match --vbios %s; refusing to validate for the "
+                             "wrong firmware" % (info["vbios"], requested_vbios))
+            return info
+    info["ok"] = True
+    return info
+
+
+def print_check_dump(path, info):
+    print("build_vfe_payload: check-dump: %s" % path)
+    print("  size: %d bytes" % info["size"])
+    print("  sha256: %s" % info["sha256"])
+    print("  vBIOS version: %s%s" % (
+        info["vbios"] if info["vbios"] else "UNKNOWN",
+        " (matches --vbios %s)" % info["requested_vbios"] if info["vbios_match"] else
+        (" (does NOT match --vbios %s)" % info["requested_vbios"] if info["requested_vbios"] else "")))
+    if info["vendor"] is not None:
+        print("  PCI IDs: vendor=0x%04x device=0x%04x%s%s" % (
+            info["vendor"], info["device"],
+            "; NPDS chip=0x%04x" % info["npds_device"] if info["npds_device"] is not None else "",
+            "; trailer images=%d" % info["trailers"] if info["trailers"] is not None else ""))
+    else:
+        print("  PCI IDs: unavailable (no unique NVIDIA legacy PCI image found)")
+    if info["layout_ok"]:
+        print("  VFE table: offset=0x%x base=0x%x entries=%d slot_size=%d"
+              % (info["vfe"], info["base"], info["count"], info["esize"]))
+        print("  GPC curve: root equation %d at 0x%x, first free slot %d at 0x%x"
+              % (info["root"], info["root_off"], info["slot"], info["slot_off"]))
+        print("  GPC clock entry: %d (%d MHz) names root %d"
+              % (info["clock_entry"], info["clock_mhz"], info["root"]))
+        print("  layout: SUPPORTED Tesla V100 VFE layout (offsets 1..%d can be generated from this dump)"
+              % GPC_CURVE_OFFSET_LIMIT)
+    else:
+        print("  layout: UNSUPPORTED: %s" % info["layout_error"])
+    if info["ok"]:
+        print("PASS: dump is supported and ready for --dump/--vbios/--offset/--output (or 'bee-undervolt calibrate')")
+    else:
+        print("FAIL: %s" % info["error"])
+    return 0 if info["ok"] else 2
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(
         description="Build a RAM-only V100 VFE undervolt payload (vbios= registry key) from YOUR OWN vBIOS dump.",
-        epilog="Example: python3 tools/build_vfe_payload.py --dump my_gpu.rom "
-               "--vbios 88.00.4F.00.04 --offset 20 --output gpu_vfe_plus20.bin")
-    ap.add_argument("--dump", required=True, help="user's own full V100 VBIOS dump (nvflash --save, nvidia-smi --gpu-rom-dump, or PCI rom sysfs file)")
-    ap.add_argument("--offset", required=True, type=positive_offset, help="positive VFE GPC curve offset in MHz-equivalent (reviewed range 1..500; start at 20/35)")
-    ap.add_argument("--output", required=True, help="output payload path (RAM-only vbios= buffer, never flashed)")
+        epilog="Examples:\n"
+               "  python3 tools/build_vfe_payload.py --check-dump my_gpu.rom [--vbios 88.00.4F.00.04]\n"
+               "  python3 tools/build_vfe_payload.py --dump my_gpu.rom --vbios 88.00.4F.00.04 "
+               "--offset 100 --output gpu_vfe_plus100.bin",
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--check-dump", metavar="FILE", default=None,
+                    help="inspect a dump without writing a payload; prints vBIOS/PCI IDs/size/SHA-256/support and PASS/FAIL; exit 0/2")
+    ap.add_argument("--dump", default=None, help="user's own full V100 VBIOS dump (nvflash --save, nvidia-smi --gpu-rom-dump, or PCI rom sysfs file)")
+    ap.add_argument("--offset", default=None, type=positive_offset,
+                    help="positive VFE GPC curve offset in MHz-equivalent (reviewed range 1..500; default floor +100, max tested +300)")
+    ap.add_argument("--output", default=None, help="output payload path (RAM-only vbios= buffer, never flashed)")
     ap.add_argument("--vbios", default=None, help="expected vBIOS version (e.g. 88.00.4F.00.04); dump must match or tool exits nonzero")
     args = ap.parse_args(argv)
 
+    if args.check_dump:
+        if args.dump or args.offset is not None or args.output:
+            print("build_vfe_payload: error: --check-dump does not write a payload; "
+                  "do not combine it with --dump/--offset/--output", file=sys.stderr)
+            return 2
+        dump = Path(args.check_dump)
+        try:
+            if not dump.is_file():
+                raise PayloadError("dump file not found: %s" % dump)
+            blob = dump.read_bytes()
+            info = inspect_dump(blob, args.vbios)
+        except PayloadError as err:
+            print("build_vfe_payload: error: %s" % err, file=sys.stderr)
+            return 2
+        except OSError as err:
+            print("build_vfe_payload: error: %s" % err, file=sys.stderr)
+            return 2
+        return print_check_dump(dump, info)
+
+    if not args.dump or args.offset is None or not args.output:
+        print("build_vfe_payload: error: --dump, --offset and --output are required "
+              "(or use --check-dump FILE to inspect a dump)", file=sys.stderr)
+        return 2
     dump = Path(args.dump)
     out_path = Path(args.output)
     try:
@@ -510,9 +648,11 @@ def main(argv=None):
     if info["trailer_images_left_untouched"]:
         print("  trailing type 0x70 trailer images left untouched: %d" % info["trailer_images_left_untouched"])
     print("  payload written: %s (%d bytes, sha256 %s)" % (out_path, info["size"], info["sha256"]))
-    print("  NOTE: RAM-only vbios= payload for YOUR dump/vBIOS only. Never flash it. Matching a vBIOS")
-    print("        version does NOT guarantee the same safe offset on another GPU (silicon variation).")
-    print("        Start low (+20/+35), run verify + stress, and keep the guard active.")
+    print("  NOTE: RAM-only vbios= payload for YOUR dump/vBIOS only. Never flash it. GPU numbering says")
+    print("        nothing about silicon: the default floor is uniform +100 for every card, and matching")
+    print("        a vBIOS version does NOT guarantee the same safe offset on another GPU. Prefer")
+    print("        'sudo bee-undervolt calibrate' (quick probes + final soak) or verify + stress, and")
+    print("        keep the guard active.")
     return 0
 
 

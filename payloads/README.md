@@ -1,9 +1,16 @@
 # Payloads and local payload generation
 
 **No modified NVIDIA firmware is shipped in this repository.** There are no
-`.bin` payload files here. Payloads are built locally from **your own card's
-vBIOS dump** and loaded only into the NVIDIA driver's RAM registry (`vbios=`);
-they are **never** written to the physical SPI flash.
+`.bin` payload files in the current tree. Payloads are built locally from **your
+own card's vBIOS dump** and loaded only into the NVIDIA driver's RAM registry
+(`vbios=`); they are **never** written to the physical SPI flash.
+
+## Repository history note (honest disclosure)
+
+Firmware payload binaries were removed from the current history via rewrite.
+Old unlinked commits may stay cached/accessible by commit SHA on GitHub for a
+while; they can remain reachable until GitHub Support purges them (or the
+repository is recreated). No payload binaries exist in current HEAD.
 
 ## How payloads are handled (fail closed)
 
@@ -39,9 +46,15 @@ checksums repaired.
   VFE layouts for arbitrary unknown vBIOS versions.** For a firmware whose
   layout is not supported by the local tool, derive a payload from your own
   dump with the upstream tools (see below) and pass it explicitly.
-- **Conservative offsets:** recommended starting offsets are **+20 (GPU0)** and
-  **+35 (GPU1+)**. A matching vBIOS does not mean an offset is safe; cards vary
-  in silicon quality. Soak-test (`verify` + `stress --hard`) before raising.
+- **Uniform default offset +100 for every GPU.** GPU index says nothing about
+  silicon quality; every card starts at the same +100 floor. A matching vBIOS
+  does not mean an offset is safe; cards vary in silicon quality. Use the
+  smart calibration flow (`install.sh --calibrate` / `bee-undervolt calibrate`:
+  quick probes, plateau/fault stop, 30 safety backoff on every stop, final soak
+  default 300 s) to find a safe offset faster, or soak-test (`verify` +
+  `stress --hard --seconds 300`) before raising. A 300 s soak at our old +300
+  setting failed on GPU1 after ~94 s (Xid 172/48/13); the +100 floor was clean
+  for 300 s.
   The +200/+300 values below were validated only on our two reference cards and
   must be passed explicitly (`--gpu0-offset 200 --gpu1-offset 300`).
 
@@ -53,6 +66,8 @@ no payload file is provided.
 
 | Target | vBIOS version | Tested offset | Payload bytes | Reference SHA-256 (not shipped) |
 | --- | --- | ---: | ---: | --- |
+| GPU0 (reference rig `0000:02:00.0`) | `88.00.8D.00.08` | +100 | 339,968 | `0e85df69ffbe1a830e09b823bd4c5e367335899e2988e30d95efe18019eab85a` |
+| GPU1 (reference rig `0000:03:00.0`) | `88.00.4F.00.04` | +100 | 327,680 | `e6cbc1438cc42c06fc084406b79171635b55c0218bdc08d2be8bdc87638efdb9` |
 | GPU0 (reference rig `0000:02:00.0`) | `88.00.8D.00.08` | +200 | 339,968 | `ecde395525fd5ec3205f0f239304bdb4b238265ba6599db4c91f9443f5a11f95` |
 | GPU0 (reference rig `0000:02:00.0`) | `88.00.8D.00.08` | +300 | 339,968 | `f888b979a360a09a1cf593c69066a25cd17cca7784022275ff053f58dfadf8c8` |
 | GPU1 (reference rig `0000:03:00.0`) | `88.00.4F.00.04` | +300 | 327,680 | `259b65ec9ddee3f833b5ae9c950706a82930df12540e2d075657fcc0bef0e2b0` |
@@ -60,8 +75,8 @@ no payload file is provided.
 `+200` / `+300` are VFE GPC curve offsets in MHz-equivalent (positive = curve
 up = lower voltage at the same clock). Reference metadata rules:
 
-- `install.sh` / `bee-undervolt autoconfig` defaults are +20 (GPU0) / +35
-  (GPU1+), not +200/+300.
+- `install.sh` / `bee-undervolt autoconfig` default offset is the uniform
+  **+100** for every GPU, not +200/+300.
 - `manifest.tsv` columns: `VBIOS`, `OFFSET`, `GPU_HINT`, `FILE`, `SHA256`,
   `BYTES`. It holds metadata only; missing `.bin` files are expected.
 - When a locally generated payload's vBIOS+offset matches one of these rows,
@@ -84,6 +99,52 @@ Only Image3 NPDS VFE equation data is edited:
 
 Every PCI/NPDS image additive checksum is repaired so each image sums to 0
 mod 256. Image0 code is never edited. Design details: `../docs/TECHNICAL.md`.
+
+## How to dump your card's vBIOS (read-only)
+
+Dump each card's **own** full vBIOS. Never flash/write the ROM; these steps
+only read it.
+
+### Option A: NVFlash (TechPowerUp, read-only save)
+
+```bash
+# Verify indices/cards first (read-only); use the index shown by NVFlash.
+sudo nvflash --list
+sudo nvflash -i 0 --save /etc/v100/gpu0_vbios_backup.rom
+sudo nvflash -i 1 --save /etc/v100/gpu1_vbios_backup.rom
+```
+
+Use only the read-only `--save` option (with `-i <index>` for multi-GPU). Never
+use NVFlash write/flash commands.
+
+### Option B: Linux sysfs PCI ROM (no extra tools)
+
+```bash
+BDF=0000:02:00.0   # from: nvidia-smi --query-gpu=index,pci.bus_id,vbios_version
+echo 1 | sudo tee /sys/bus/pci/devices/$BDF/rom
+sudo dd if=/sys/bus/pci/devices/$BDF/rom of=/etc/v100/gpu0_vbios_backup.rom bs=1M status=progress
+echo 0 | sudo tee /sys/bus/pci/devices/$BDF/rom
+```
+
+Repeat per GPU (GPU1 is usually `0000:03:00.0`; always use the BDF reported by
+`nvidia-smi`). The `rom` file is read-only until enabled and returns to
+write-protected after `echo 0`; if the kernel/driver exposes no readable ROM
+(`dd` permission/size error), use NVFlash instead.
+
+### Confirm the dump
+
+```bash
+nvidia-smi --query-gpu=index,pci.bus_id,vbios_version --format=csv
+ls -l /etc/v100/gpu*_vbios_backup.rom   # reference PCIe 16GB full sizes: 330,240 / 342,528 B
+sha256sum /etc/v100/gpu*_vbios_backup.rom
+python3 tools/build_vfe_payload.py --check-dump /etc/v100/gpu0_vbios_backup.rom --vbios 88.00.8D.00.08
+```
+
+`--check-dump` verifies the dump is a supported V100 image and that its vBIOS
+version matches `nvidia-smi`; it writes no payload. Expected full-dump sizes on
+our reference V100-PCIE-16GB cards are about 330,240 B and 342,528 B (other
+V100 models may differ; a tiny 64 KiB sysfs read is usually a truncated/failed
+dump, not a full ROM). Record `sha256sum` for your backups.
 
 ## Generating your own with upstream tools
 

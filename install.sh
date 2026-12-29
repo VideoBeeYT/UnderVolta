@@ -12,8 +12,15 @@
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-GPU0_OFFSET=20
-GPU1_OFFSET=35
+# Single uniform +100 floor for EVERY GPU: GPU numbering says nothing about silicon.
+GPU0_OFFSET=100
+GPU1_OFFSET=100
+GPU0_OFFSET_SET=0
+GPU1_OFFSET_SET=0
+UNIFORM_OFFSET_SET=0
+CALIBRATE=0
+SOAK_SECONDS=""
+MAX_OFFSET=""
 GPU0_PAYLOAD=""
 GPU1_PAYLOAD=""
 GPU2_PAYLOAD=""
@@ -39,25 +46,42 @@ Usage: sudo ./install.sh [options]
 Default TRY-BEFORE-BOOT flow (current boot only):
   1. read-only preflight: every GPU needs a payload for its exact detected vBIOS:
      - generate locally from YOUR OWN vBIOS dump: --gpu0-dump FILE / --gpu1-dump FILE
-       (or place /etc/v100/gpu0_vbios_backup.rom and gpu1_vbios_backup.rom), or
-     - pass an explicit payload: --gpu0-payload FILE / --gpu1-payload FILE.
+       (also --gpu2-dump/--gpu3-dump; or place /etc/v100/gpuN_vbios_backup.rom), or
+     - pass an explicit payload: --gpu0-payload FILE / --gpu1-payload FILE (up to GPU3).
      No modified NVIDIA firmware binaries are shipped in this repo. Unknown
      vBIOS / missing payload fails closed before any file or service changes.
+     Dump your own vBIOS first (NVFlash save or Linux sysfs ROM read with the
+     driver unloaded); check a dump with:
+       python3 tools/build_vfe_payload.py --check-dump YOUR_DUMP.rom
+     (the installer never unloads the driver to dump it for you).
   2. install files/units, build stress+verify binary (needs nvcc)
   3. autoconfig payloads + /etc/v100/undervolt.conf
-  4. record stock hashes, apply RAM-only undervolt now, start guard/deadman
-     transiently (NOT enabled at boot), verify + hard-stress test
+  4. record stock hashes, apply RAM-only undervolt now (or run smart
+     calibration with --calibrate), start guard/deadman transiently (NOT
+     enabled at boot), verify + hard-stress test
   5. reboot restores stock; boot persistence stays OFF until you persist.
 
-Default offsets are conservative (+20 GPU0, +35 GPU1+). Matching a vBIOS does
-NOT mean an offset is safe for your silicon: start low, verify + stress + soak,
-and only then consider raising offsets. The reference rig's tested high offsets
-(+200 GPU0, +300 GPU1) can be requested explicitly with --gpu0-offset 200
---gpu1-offset 300 after you understand the risk.
+The default floor is ONE UNIFORM +100 for every GPU (GPU0=GPU1=GPU2=GPU3=100):
+GPU numbering says nothing about silicon. Matching a vBIOS does NOT mean an
+offset is safe for your card; start at the +100 floor, verify + stress + soak,
+or let --calibrate search safely per GPU (quick probes, power-plateau/fault
+stop, backoff margin, final soak). Explicit overrides are allowed (--offset N
+for all GPUs, or --gpu0-offset/--gpu1-offset; the reference rig's high values
++200/+300 must be requested explicitly after understanding the risk).
 
 Options:
-  --gpu0-offset N      VFE curve offset for GPU0 (default 20)
-  --gpu1-offset N      VFE curve offset for GPU1+ (default 35)
+  --offset N           explicit uniform VFE offset for ALL GPUs (overrides default 100)
+  --gpu0-offset N      explicit VFE offset for GPU0 (overrides default 100)
+  --gpu1-offset N      explicit VFE offset for GPU1+ (overrides default 100)
+  --calibrate          smart per-GPU offset search starting at the uniform +100
+                       floor (runs `bee-undervolt calibrate` on this boot, then
+                       final verify + hard stress). Updates chosen per-GPU
+                       payloads in /etc/v100/undervolt.conf. Incompatible with
+                       --offset/--gpu*-offset and --no-apply. Boot units stay
+                       disabled unless --persist is also given.
+  --soak-seconds S     (with --calibrate) final soak duration S seconds
+  --max-offset N       (with --calibrate) maximum offset to try (default 300;
+                       bee-undervolt calibrate also supports up to 500)
   --gpu0-dump FILE     generate GPU0 payload from your own full vBIOS dump
   --gpu1-dump FILE     generate GPU1 payload from your own full vBIOS dump
   --gpu2-dump FILE     generate GPU2 payload (3-4 GPU rigs; optional)
@@ -99,14 +123,27 @@ rollback_services() {
 
 while [ $# -gt 0 ]; do
   case "$1" in
+    --offset)
+      [ $# -ge 2 ] || die "option $1 requires a value"
+      [[ "$2" =~ ^[0-9]+$ ]] && [ "$2" -gt 0 ] || die "--offset must be a positive integer MHz-equivalent offset (got '$2')"
+      GPU0_OFFSET="$2"; GPU1_OFFSET="$2"; UNIFORM_OFFSET_SET=1; shift 2 ;;
     --gpu0-offset)
       [ $# -ge 2 ] || die "option $1 requires a value"
       [[ "$2" =~ ^[0-9]+$ ]] && [ "$2" -gt 0 ] || die "--gpu0-offset must be a positive integer MHz-equivalent offset (got '$2')"
-      GPU0_OFFSET="$2"; shift 2 ;;
+      GPU0_OFFSET="$2"; GPU0_OFFSET_SET=1; shift 2 ;;
     --gpu1-offset)
       [ $# -ge 2 ] || die "option $1 requires a value"
       [[ "$2" =~ ^[0-9]+$ ]] && [ "$2" -gt 0 ] || die "--gpu1-offset must be a positive integer MHz-equivalent offset (got '$2')"
-      GPU1_OFFSET="$2"; shift 2 ;;
+      GPU1_OFFSET="$2"; GPU1_OFFSET_SET=1; shift 2 ;;
+    --calibrate) CALIBRATE=1; shift ;;
+    --soak-seconds)
+      [ $# -ge 2 ] || die "option $1 requires a value"
+      [[ "$2" =~ ^[0-9]+([.][0-9]+)?$ ]] || die "--soak-seconds must be a non-negative number (got '$2')"
+      SOAK_SECONDS="$2"; shift 2 ;;
+    --max-offset)
+      [ $# -ge 2 ] || die "option $1 requires a value"
+      [[ "$2" =~ ^[0-9]+$ ]] && [ "$2" -gt 0 ] || die "--max-offset must be a positive integer MHz-equivalent offset (got '$2')"
+      MAX_OFFSET="$2"; shift 2 ;;
     --gpu0-payload)
       [ $# -ge 2 ] || die "option $1 requires a value"
       GPU0_PAYLOAD="$2"; shift 2 ;;
@@ -155,6 +192,33 @@ for i in 0 1 2 3; do
 done
 if [ "$APPLY_NOW" != 1 ] && [ "$PERSIST" = 1 ]; then
   die "--persist requires applying and verifying now (cannot combine with --no-apply); use 'sudo bee-undervolt persist' after a successful try"
+fi
+if [ "$CALIBRATE" != 1 ]; then
+  if [ -n "$SOAK_SECONDS" ]; then
+    die "--soak-seconds requires --calibrate"
+  fi
+  if [ -n "$MAX_OFFSET" ]; then
+    die "--max-offset requires --calibrate"
+  fi
+else
+  if [ "$UNIFORM_OFFSET_SET" = 1 ] || [ "$GPU0_OFFSET_SET" = 1 ] || [ "$GPU1_OFFSET_SET" = 1 ]; then
+    die "--calibrate chooses offsets automatically; do not combine it with --offset/--gpu0-offset/--gpu1-offset"
+  fi
+  if [ "$APPLY_NOW" != 1 ]; then
+    die "--calibrate applies and tests on the current boot; cannot combine with --no-apply"
+  fi
+  if [ -n "$MAX_OFFSET" ] && [ "$MAX_OFFSET" -lt 100 ]; then
+    die "--max-offset must be >= 100 (the uniform calibration floor)"
+  fi
+  if [ -n "$MAX_OFFSET" ] && [ "$MAX_OFFSET" -gt 500 ]; then
+    die "--max-offset must be <= 500 (bee-undervolt calibrate hard maximum)"
+  fi
+  for i in 0 1 2 3; do
+    pv="GPU${i}_PAYLOAD"
+    if [ -n "${!pv}" ]; then
+      die "--calibrate generates payloads for each offset from your OWN vBIOS dump; use --gpu${i}-dump (or /etc/v100/gpu${i}_vbios_backup.rom), not --gpu${i}-payload"
+    fi
+  done
 fi
 
 if [ "$(id -u)" != 0 ]; then
@@ -236,7 +300,7 @@ echo "-- preflight: checking each GPU vBIOS + payload source (read-only; dumps g
 if ! python3 - "$REPO_DIR" "$GPU0_OFFSET" "$GPU1_OFFSET" \
       "$GPU0_PAYLOAD" "$GPU1_PAYLOAD" "$GPU2_PAYLOAD" "$GPU3_PAYLOAD" \
       "$GPU0_DUMP" "$GPU1_DUMP" "$GPU2_DUMP" "$GPU3_DUMP" \
-      "$TMPGEN" "$TMPGEN/payloads.env" <<'PY'
+      "$TMPGEN" "$TMPGEN/payloads.env" "$CALIBRATE" <<'PY'
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -253,6 +317,7 @@ pays = {i: sys.argv[4 + i] for i in range(4)}
 dumps_arg = {i: sys.argv[8 + i] for i in range(4)}
 tmpdir = Path(sys.argv[12])
 env_file = Path(sys.argv[13])
+require_dumps = (sys.argv[14] == "1")
 loader = importlib.machinery.SourceFileLoader("under_volta_bu", str(repo / "scripts" / "bee-undervolt"))
 spec = importlib.util.spec_from_loader("under_volta_bu", loader)
 mod = importlib.util.module_from_spec(spec)
@@ -292,7 +357,11 @@ try:
             continue
         if resolved[idx]:
             if not Path(resolved[idx]).expanduser().is_file():
-                raise mod.UndervoltError("explicit payload for GPU%d not found: %s" % (idx, resolved[idx]))
+                raise mod.UndervoltError(
+                    "explicit payload for GPU%d not found: %s. Generate one from your OWN vBIOS dump with "
+                    "tools/build_vfe_payload.py --dump YOUR_DUMP.rom --vbios %s --offset %d --output FILE, "
+                    "or pass --gpu%d-dump YOUR_DUMP.rom" % (idx, resolved[idx], by_idx[idx].get("vbios_version", ""),
+                                                           (gpu0_off if idx == 0 else gpu1_off), idx))
             resolved[idx] = str(Path(resolved[idx]).expanduser().resolve())
             continue
         dump = given_dump[idx]
@@ -302,14 +371,35 @@ try:
                 dump = str(auto)
                 print("preflight: using auto-detected vBIOS dump for GPU%d: %s" % (idx, auto))
         if not dump:
+            if require_dumps:
+                raise mod.UndervoltError(
+                    "--calibrate requires your OWN full vBIOS dump for GPU%d: pass --gpu%d-dump FILE or "
+                    "place /etc/v100/gpu%d_vbios_backup.rom.\n"
+                    "Back up your own vBIOS first (NVFlash --save FILE or /sys/bus/pci/devices/<BDF>/rom "
+                    "with the NVIDIA driver unloaded), then validate it with:\n"
+                    "  python3 tools/build_vfe_payload.py --check-dump YOUR_DUMP.rom\n"
+                    "Calibration generates candidate payloads per offset from your dump; it cannot use "
+                    "another card's dump or a prebuilt payload." % (idx, idx, idx))
             continue
         dp = Path(dump).expanduser()
         if not dp.is_file():
-            raise mod.UndervoltError("vBIOS dump for GPU%d not found: %s" % (idx, dp))
+            raise mod.UndervoltError(
+                "vBIOS dump for GPU%d not found or not a regular file: %s.\n"
+                "Back up YOUR OWN vBIOS first: NVFlash save (e.g. nvflash --save FILE), or read "
+                "/sys/bus/pci/devices/<BDF>/rom with the NVIDIA driver unloaded (never done automatically "
+                "by this installer; see docs/TROUBLESHOOTING.md). Then check it with:\n"
+                "  python3 tools/build_vfe_payload.py --check-dump %s\n"
+                "and pass --gpu%d-dump FILE (or copy it to /etc/v100/gpu%d_vbios_backup.rom). Never reuse "
+                "another card's dump or payload." % (idx, dp, dp, idx, idx))
         if dp.stat().st_size <= 0:
-            raise mod.UndervoltError("vBIOS dump for GPU%d is empty: %s" % (idx, dp))
+            raise mod.UndervoltError(
+                "vBIOS dump for GPU%d is empty: %s. Dump your own vBIOS again (NVFlash --save FILE, or "
+                "/sys/bus/pci/devices/<BDF>/rom with driver unloaded) and check it with "
+                "python3 tools/build_vfe_payload.py --check-dump FILE." % (idx, dp))
         if not gen.is_file():
-            raise mod.UndervoltError("payload generator missing: %s (needed for --gpu%d-dump)" % (gen, idx))
+            raise mod.UndervoltError(
+                "payload generator missing: %s (needed for --gpu%d-dump). Restore tools/build_vfe_payload.py "
+                "in the UnderVolta repo." % (gen, idx))
         g = by_idx[idx]
         vbios = str(g.get("vbios_version", "")).strip()
         offset = gpu0_off if idx == 0 else gpu1_off
@@ -325,8 +415,10 @@ try:
         if proc.returncode != 0 or not out.is_file() or out.stat().st_size <= 0:
             detail = (proc.stderr or proc.stdout or "").strip()
             raise mod.UndervoltError(
-                "payload generation failed for GPU%d (vBIOS %s, offset +%d, dump %s): %s"
-                % (idx, vbios, offset, dp, detail[-800:] or "generator returned %d" % proc.returncode))
+                "payload generation failed for GPU%d (detected vBIOS %s, offset +%d, dump %s):\n%s\n"
+                "Check the dump first: python3 tools/build_vfe_payload.py --check-dump %s\n"
+                "Dump must be YOUR OWN full VBIOS for this exact card/vBIOS; never reuse another card's dump or payload."
+                % (idx, vbios, offset, dp, detail[-800:] or "generator returned %d" % proc.returncode, dp))
         resolved[idx] = str(out.resolve())
         got_sha = sha256_file(out)
         choice = mod.match_payload(manifest, vbios, offset, idx)
@@ -354,9 +446,12 @@ except mod.UndervoltError as err:
     if "no payload" in str(err) or "manifest payload missing" in str(err):
         print("preflight: no payload is available for every detected GPU. UnderVolta does not "
               "ship firmware binaries. Provide your own full vBIOS dump with "
-              "--gpu0-dump/--gpu1-dump (or place /etc/v100/gpu0_vbios_backup.rom and "
-              "gpu1_vbios_backup.rom), or pass --gpu0-payload/--gpu1-payload. "
-              "Never reuse another card's firmware payload.", file=sys.stderr)
+              "--gpu0-dump/--gpu1-dump (also gpu2/3; or place /etc/v100/gpuN_vbios_backup.rom), "
+              "or pass --gpuN-payload FILE.\n"
+              "To get your own dump: NVFlash --save FILE, or read /sys/bus/pci/devices/<BDF>/rom "
+              "with the NVIDIA driver unloaded; then validate with\n"
+              "  python3 tools/build_vfe_payload.py --check-dump YOUR_DUMP.rom\n"
+              "Never reuse another card's firmware dump or payload.", file=sys.stderr)
     sys.exit(1)
 except OSError as err:
     print("preflight: cannot read GPU/manifest data: %s" % err, file=sys.stderr)
@@ -380,8 +475,10 @@ PF_GPU1_PAYLOAD=${PF_GPU1_PAYLOAD:-}
 PF_GPU2_PAYLOAD=${PF_GPU2_PAYLOAD:-}
 PF_GPU3_PAYLOAD=${PF_GPU3_PAYLOAD:-}
 
-if [ "$GPU0_OFFSET" -lt 100 ] || [ "$GPU1_OFFSET" -lt 100 ]; then
-  echo "NOTE: conservative offsets selected (GPU0=+${GPU0_OFFSET}, GPU1=+${GPU1_OFFSET}). A matching vBIOS does NOT mean an offset is safe: every GPU die differs. Verify + stress + soak before raising offsets (reference rig tested high offsets: --gpu0-offset 200 --gpu1-offset 300, yours may differ)."
+if [ "$CALIBRATE" = 1 ]; then
+  echo "NOTE: smart calibration will search per-GPU offsets starting at the uniform +100 floor; a matching vBIOS does NOT guarantee any offset is safe (silicon variation)."
+else
+  echo "NOTE: requested offsets GPU0=+${GPU0_OFFSET}, GPU1+=+${GPU1_OFFSET} (default floor is ONE UNIFORM +100 for every GPU; GPU numbering says nothing about silicon). A matching vBIOS does NOT mean an offset is safe: verify + stress + soak, or use --calibrate for a smart per-GPU search. High reference values (+200/+300) must be explicit and are not guaranteed."
 fi
 
 # 1) Install payload manifest (metadata/hashes only), config template, scripts and units.
@@ -435,6 +532,9 @@ if [ -n "$NVCC" ]; then
   fi
 else
   echo "WARNING: nvcc not found - deterministic verification and stress test are unavailable." >&2
+fi
+if [ "$CALIBRATE" = 1 ] && [ "$STRESS_OK" != 1 ]; then
+  die "--calibrate requires the nvcc-built stress/verify binary; install the CUDA toolkit and retry (calibration cannot be combined with unverified --force apply). Nothing was applied and no boot unit was enabled."
 fi
 
 # 3) Auto-detect GPUs/vBIOS and write /etc/v100/undervolt.conf + payload copies.
@@ -515,15 +615,28 @@ else
   echo "WARNING: skipping stock hash recording (nvcc unavailable; --force given)."
 fi
 
-# 5) Apply RAM-only undervolt NOW for the current boot (starts guard/deadman transiently).
-echo "-- applying RAM vBIOS undervolt now (current boot only; boot persistence stays OFF unless --persist)"
-if [ "$FORCE" = 1 ]; then
-  if ! /usr/local/sbin/bee-undervolt apply --force; then
-    rollback_services "payload injection/apply failed (see /var/log/v100-vfe-undervolt.log)"
+# 5) Apply RAM-only undervolt NOW for the current boot (starts guard/deadman transiently),
+#    or run smart per-GPU calibration before final verify+stress.
+if [ "$CALIBRATE" = 1 ]; then
+  echo "-- smart calibration: per-GPU offset search from uniform +100 floor (current boot only; boot persistence stays OFF unless --persist)"
+  CAL_ARGS=(/usr/local/sbin/bee-undervolt calibrate)
+  if [ -n "$SOAK_SECONDS" ]; then CAL_ARGS+=(--soak-seconds "$SOAK_SECONDS"); fi
+  if [ -n "$MAX_OFFSET" ]; then CAL_ARGS+=(--max-offset "$MAX_OFFSET"); fi
+  if ! "${CAL_ARGS[@]}"; then
+    rollback_services "smart calibration failed (see messages above; no boot unit was enabled)"
   fi
+  echo "-- calibration finished; chosen per-GPU payloads/offsets are persisted in /etc/v100/undervolt.conf"
+  /usr/local/sbin/bee-undervolt status || true
 else
-  if ! /usr/local/sbin/bee-undervolt apply; then
-    rollback_services "payload injection/apply failed (see /var/log/v100-vfe-undervolt.log)"
+  echo "-- applying RAM vBIOS undervolt now (uniform/requested offsets GPU0=+${GPU0_OFFSET}, GPU1+=+${GPU1_OFFSET}; current boot only; boot persistence stays OFF unless --persist)"
+  if [ "$FORCE" = 1 ]; then
+    if ! /usr/local/sbin/bee-undervolt apply --force; then
+      rollback_services "payload injection/apply failed (see /var/log/v100-vfe-undervolt.log)"
+    fi
+  else
+    if ! /usr/local/sbin/bee-undervolt apply; then
+      rollback_services "payload injection/apply failed (see /var/log/v100-vfe-undervolt.log)"
+    fi
   fi
 fi
 
@@ -548,14 +661,9 @@ fi
 # 7) Only after success: persist boot units if explicitly requested.
 if [ "$PERSIST" = 1 ]; then
   echo "-- persisting boot services (enable at boot): ${BOOT_UNITS[*]}"
-  if ! systemctl enable "${BOOT_UNITS[@]}" >/dev/null 2>&1; then
-    rollback_services "failed to enable persistent boot units"
+  if ! /usr/local/sbin/bee-undervolt persist; then
+    rollback_services "failed to persist boot units (see persist errors above)"
   fi
-  for u in "${BOOT_UNITS[@]}"; do
-    if ! systemctl is-enabled --quiet "$u"; then
-      rollback_services "boot unit $u is not enabled after persist"
-    fi
-  done
 fi
 
 echo
@@ -567,6 +675,9 @@ else
   echo "Reboot restores stock firmware; no undervolt boot unit is enabled."
   echo "If verify + stress passed and you accept the risk, persist with:"
   echo "  sudo bee-undervolt persist"
+fi
+if [ "$CALIBRATE" = 1 ]; then
+  echo "Smart calibration result: per-GPU payloads/offsets were chosen and saved in /etc/v100/undervolt.conf (offsets may differ per GPU)."
 fi
 /usr/local/sbin/bee-undervolt status
 cat <<'EOF'

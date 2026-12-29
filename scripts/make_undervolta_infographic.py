@@ -84,8 +84,8 @@ d.line([(sc(60), sc(186)), (sc(W - 60), sc(186))], fill=BORDER, width=sc(2))
 
 # ---------- metric cards ----------
 cards = [
-    ("GPU0 POWER", "-22.1%", "113 W -> 88 W (+300, our rig)", BLUE),
-    ("GPU1 POWER", "-20.2%", "114 W -> 91-92 W (+300, our rig)", GREEN),
+    ("GPU0 POWER", "-22.1%", "113 W -> 88 W (+300 short test)", BLUE),
+    ("GPU1 POWER", "-20.2%", "114 W -> 91-92 W (+300 short test)", GREEN),
     ("FLASH WRITES", "0", "RAM registry override only", AMBER),
     ("HASH MATCH", "100%", "FFMA + MMA identical to stock", (167, 139, 250)),
 ]
@@ -103,7 +103,7 @@ px, py, pw, ph = 60, 382, 930, 438
 rrect(px, py, pw, ph, fill=CARD, outline=BORDER, r=20)
 text(px + 28, py + 22, "Power vs VFE curve offset", F_H2, TEXT)
 text(px + 28, py + 62, "Our 2 cards: SM 1380 MHz locked, HBM 877 MHz, 200 W cap, 85% fans", F_SMALL, MUTED)
-text(px + 28, py + 88, "Start at +20 / +35; +200 / +300 are our two cards only - results vary", F_AXIS, AMBER)
+text(px + 28, py + 88, "Default +100; +300 short test only: GPU1 failed 300 s soak (Xid 172/48)", F_AXIS, AMBER)
 # legend
 lx = px + 618
 d.line([(sc(lx), sc(py + 31)), (sc(lx + 28), sc(py + 31))], fill=BLUE, width=sc(3))

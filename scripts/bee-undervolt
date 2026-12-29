@@ -45,8 +45,9 @@ UNITS_START_AFTER_APPLY = [
 ]
 
 CONF_ORDER = [
-    "GPU0_BDF", "GPU0_PAYLOAD", "GPU1_BDF", "GPU1_PAYLOAD", "GPU2_BDF", "GPU2_PAYLOAD",
-    "GPU3_BDF", "GPU3_PAYLOAD", "POWER_CAP_W", "POWER_SAFE_W", "ECC_ENFORCE", "SM_CLOCK_LOCK",
+    "GPU0_BDF", "GPU0_PAYLOAD", "GPU0_OFFSET", "GPU1_BDF", "GPU1_PAYLOAD", "GPU1_OFFSET",
+    "GPU2_BDF", "GPU2_PAYLOAD", "GPU2_OFFSET", "GPU3_BDF", "GPU3_PAYLOAD", "GPU3_OFFSET",
+    "POWER_CAP_W", "POWER_SAFE_W", "ECC_ENFORCE", "SM_CLOCK_LOCK",
     "FAN_PATH", "FAN_PWM", "FAN_CHANNELS", "TEMP_WARM_C", "TEMP_HOT_C", "TEMP_CRIT_C",
     "TEMP_SHUTDOWN_C", "MEM_TEMP_SHUTDOWN_C", "TEMP_RECOVER_C", "POLL_SECONDS",
     "ECC_FAST_MS", "GPU_NAME_MATCH", "GPU_COUNT", "STOP_UNITS", "NVIDIA_SMI",
@@ -60,8 +61,16 @@ CONF_DEFAULTS = {
     "FAN_PWM": "217",
     "GPU_NAME_MATCH": "V100",
 }
-DEFAULT_GPU0_OFFSET = 20
-DEFAULT_GPU1_OFFSET = 35
+DEFAULT_GPU0_OFFSET = 100
+DEFAULT_GPU1_OFFSET = 100
+CALIBRATE_DEFAULT_START = 100
+CALIBRATE_DEFAULT_MAX = 300
+CALIBRATE_DEFAULT_STEP = 50
+CALIBRATE_DEFAULT_BACKOFF = 30
+CALIBRATE_DEFAULT_PROBE_SECONDS = 8.0
+CALIBRATE_DEFAULT_SOAK_SECONDS = 300.0
+CALIBRATE_DEFAULT_PLATEAU_W = 2.5
+CALIBRATE_HARD_MAX_OFFSET = 500
 PERSIST_UNITS = [
     "v100-vfe-undervolt.service",
     "v100-dual-protection.service",
@@ -117,6 +126,29 @@ def write_atomic(path, text):
                 tmp.unlink()
         except OSError:
             pass
+
+
+def write_bytes_atomic(path, data):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(".%s.tmp.%d" % (path.name, os.getpid()))
+    try:
+        tmp.write_bytes(data)
+        os.chmod(str(tmp), 0o644)
+        os.replace(str(tmp), str(path))
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+
+
+def conf_float(cfg, key, default):
+    try:
+        return float(cfg.get(key, default))
+    except (TypeError, ValueError):
+        return float(default)
 
 
 def run(cmd, timeout=20, check=False):
@@ -412,12 +444,354 @@ def build_payloads_from_dumps(gpus, dumps, offsets, out_dir, builder_path=None):
     return result
 
 
+def calibration_candidates(start_offset, max_offset, step):
+    """Planned quick-probe offsets: start, start+step, ... <= max_offset."""
+    if step <= 0 or max_offset < start_offset:
+        return []
+    out = []
+    off = start_offset
+    while off <= max_offset:
+        out.append(off)
+        if len(out) > 1000:
+            break
+        off += step
+    return out
+
+
+def run_calibration(gpu_indices, start_offset, max_offset, step, probe_seconds, soak_seconds,
+                    backoff=CALIBRATE_DEFAULT_BACKOFF, plateau_w=CALIBRATE_DEFAULT_PLATEAU_W,
+                    temp_limit=70.0, power_limit=194.0, apply_fn=None, probe_fn=None, log_fn=None):
+    """Pure calibration decision loop (no GPU/root; callbacks are injected for tests).
+
+    apply_fn(offsets_dict) -> bool applies candidate payloads/config and returns success.
+    probe_fn(offsets_dict, seconds, is_soak) -> dict:
+        {"ok": bool, "latched": bool, "global_fault": str|None,
+         "gpus": {idx: {"ok": bool, "faults": [..], "max_temp": float, "max_power": float}}}
+    Returns dict with ok/latched/aborted/interrupted/states/steps/chosen/reason/soak.
+    """
+    def log(s):
+        if log_fn:
+            log_fn(s)
+
+    gpu_indices = [int(i) for i in gpu_indices]
+    states = {}
+    for idx in gpu_indices:
+        states[idx] = {
+            "idx": idx, "candidate": int(start_offset), "last_good": None, "last_power": None,
+            "chosen": None, "status": "probing", "reason": "",
+        }
+    steps = []
+    soak_result = None
+    aborted = False
+    interrupted = False
+    latched = False
+    reason = ""
+    abort_kind = ""
+    applied_offsets = None
+    total_probes = 0
+
+    def active():
+        return [s for s in states.values() if s["status"] == "probing"]
+
+    def offsets_for_apply():
+        out = {}
+        for idx, s in states.items():
+            if s["status"] == "probing":
+                out[idx] = s["candidate"]
+            elif s["chosen"] is not None:
+                out[idx] = s["chosen"]
+            elif s["last_good"] is not None:
+                out[idx] = max(start_offset, s["last_good"] - backoff)
+            else:
+                out[idx] = start_offset
+        return out
+
+    def chosen_map():
+        return {idx: s["chosen"] for idx, s in states.items() if s["chosen"] is not None}
+
+    def gpu_result(res, idx):
+        g = res.get("gpus") or {}
+        r = g.get(idx)
+        if r is None:
+            r = g.get(str(idx))
+        if r is None:
+            r = {"ok": False, "faults": ["missing probe result"], "max_temp": None, "max_power": None}
+        return r
+
+    def fmt_offsets(offs):
+        return " ".join("GPU%d=+%d" % (i, offs[i]) for i in sorted(offs))
+
+    def fmt_metrics(entry):
+        parts = []
+        if entry.get("max_temp") is not None:
+            parts.append("max_temp=%.1fC" % float(entry["max_temp"]))
+        if entry.get("max_power") is not None:
+            parts.append("max_power=%.1fW" % float(entry["max_power"]))
+        faults = entry.get("faults") or []
+        if faults:
+            parts.append("faults=" + "; ".join(str(x) for x in faults))
+        return " ".join(parts)
+
+    plan_line = ("calibrate plan: start=+%d max=+%d step=+%d probe=%.1fs soak=%.1fs backoff=%d "
+                 "plateau=%.2fW candidates=%s"
+                 % (start_offset, max_offset, step, probe_seconds, soak_seconds, backoff,
+                    plateau_w, ",".join("+%d" % x for x in calibration_candidates(start_offset, max_offset, step))))
+    log(plan_line)
+    step_num = 0
+    try:
+        while active() and not aborted:
+            step_num += 1
+            offs = offsets_for_apply()
+            log("probe step %d start: %s" % (step_num, fmt_offsets(offs)))
+            if apply_fn is not None:
+                try:
+                    applied = bool(apply_fn(offs))
+                except Exception as e:
+                    log("apply failed with error: %s" % e)
+                    applied = False
+                if not applied:
+                    aborted = True
+                    abort_kind = "apply_failed"
+                    reason = "apply failed for candidate offsets %s" % fmt_offsets(offs)
+                    break
+                applied_offsets = dict(offs)
+            try:
+                res = probe_fn(offs, float(probe_seconds), False) if probe_fn else {"ok": False}
+            except Exception as e:
+                aborted = True
+                abort_kind = "probe_error"
+                reason = "probe error at %s: %s" % (fmt_offsets(offs), e)
+                break
+            total_probes += 1
+            if res.get("latched"):
+                latched = True
+                aborted = True
+                abort_kind = "latched"
+                reason = "guard emergency latch appeared during probe at %s" % fmt_offsets(offs)
+                log("FAULT: " + reason)
+                break
+            if res.get("global_fault"):
+                aborted = True
+                abort_kind = "global_fault"
+                reason = "global fault during probe at %s: %s" % (fmt_offsets(offs), res.get("global_fault"))
+                log("FAULT: " + reason)
+                break
+            rec = {"step": step_num, "offsets": dict(offs), "gpus": {}}
+            for idx in sorted(states):
+                s = states[idx]
+                if s["status"] != "probing":
+                    continue
+                r = gpu_result(res, idx)
+                entry = {
+                    "ok": bool(r.get("ok")), "max_temp": r.get("max_temp"),
+                    "max_power": r.get("max_power"), "faults": list(r.get("faults") or []),
+                }
+                rec["gpus"][idx] = entry
+                metrics = fmt_metrics(entry)
+                log("probe step %d result: GPU%d +%d %s%s" % (
+                    step_num, idx, offs[idx], "PASS" if entry["ok"] else "FAIL",
+                    (" " + metrics) if metrics else ""))
+                if not entry["ok"]:
+                    if s["last_good"] is None:
+                        s["status"] = "failed_floor"
+                        s["chosen"] = None
+                        s["reason"] = "probe failed at start offset +%d: %s" % (
+                            offs[idx], "; ".join(entry["faults"]) or "failure")
+                        aborted = True
+                        abort_kind = "floor_failed"
+                        reason = "GPU%d failed probe at start offset +%d (%s)" % (
+                            idx, offs[idx], "; ".join(entry["faults"]) or "failure")
+                        log("ABORT: " + reason)
+                    else:
+                        safe = s["last_good"]
+                        chosen = max(start_offset, safe - backoff)
+                        s["chosen"] = chosen
+                        s["status"] = "fault_backoff"
+                        s["reason"] = ("fault at +%d; last safe +%d backed off %d -> chosen +%d"
+                                       % (offs[idx], safe, backoff, chosen))
+                        log("GPU%d %s" % (idx, s["reason"]))
+                else:
+                    s["last_good"] = s["candidate"]
+                    pwr = entry.get("max_power")
+                    tmp = entry.get("max_temp")
+                    benefit = None
+                    if s["last_power"] is not None and pwr is not None:
+                        benefit = float(s["last_power"]) - float(pwr)
+                    if pwr is not None:
+                        s["last_power"] = pwr
+                    if benefit is not None and benefit < plateau_w:
+                        s["chosen"] = max(start_offset, s["candidate"] - backoff)
+                        s["status"] = "plateau"
+                        s["reason"] = ("power benefit %.2fW < %.2fW plateau at +%d; stop stepping, back off %d -> chosen +%d"
+                                       % (benefit, plateau_w, s["candidate"], backoff, s["chosen"]))
+                        log("GPU%d %s" % (idx, s["reason"]))
+                    elif tmp is not None and temp_limit is not None and float(tmp) >= float(temp_limit):
+                        s["chosen"] = max(start_offset, s["candidate"] - backoff)
+                        s["status"] = "plateau_thermal"
+                        s["reason"] = ("max temp %.1fC >= %.1fC limit at +%d; stop stepping, back off %d -> chosen +%d"
+                                       % (float(tmp), float(temp_limit), s["candidate"], backoff, s["chosen"]))
+                        log("GPU%d %s" % (idx, s["reason"]))
+                    elif pwr is not None and power_limit is not None and float(pwr) >= float(power_limit):
+                        s["chosen"] = max(start_offset, s["candidate"] - backoff)
+                        s["status"] = "plateau_power"
+                        s["reason"] = ("max power %.1fW >= %.1fW limit at +%d; stop stepping, back off %d -> chosen +%d"
+                                       % (float(pwr), float(power_limit), s["candidate"], backoff, s["chosen"]))
+                        log("GPU%d %s" % (idx, s["reason"]))
+                    elif s["candidate"] + step > max_offset:
+                        s["chosen"] = max(start_offset, s["candidate"] - backoff)
+                        s["status"] = "reached_max"
+                        s["reason"] = ("reached max offset +%d cleanly; back off %d -> chosen +%d"
+                                       % (max_offset, backoff, s["chosen"]))
+                        log("GPU%d %s" % (idx, s["reason"]))
+                    else:
+                        s["candidate"] += step
+            steps.append(rec)
+            if aborted:
+                break
+
+        if not aborted:
+            final_offsets = {}
+            for idx, s in states.items():
+                if s["chosen"] is None:
+                    s["chosen"] = s["last_good"] if s["last_good"] is not None else start_offset
+                    s["status"] = "fallback"
+                final_offsets[idx] = s["chosen"]
+            log("apply final chosen offsets: %s" % fmt_offsets(final_offsets))
+            if apply_fn is not None:
+                try:
+                    applied = bool(apply_fn(final_offsets))
+                except Exception as e:
+                    log("final apply failed with error: %s" % e)
+                    applied = False
+                if not applied:
+                    aborted = True
+                    abort_kind = "apply_failed"
+                    reason = "final apply failed for chosen offsets %s" % fmt_offsets(final_offsets)
+                else:
+                    applied_offsets = dict(final_offsets)
+        if not aborted and soak_seconds and float(soak_seconds) > 0:
+            soak_attempt = 0
+            while True:
+                final_offsets = {idx: states[idx]["chosen"] for idx in states}
+                log("soak start %.1fs: %s" % (float(soak_seconds), fmt_offsets(final_offsets)))
+                try:
+                    res = probe_fn(final_offsets, float(soak_seconds), True) if probe_fn else {"ok": False}
+                except Exception as e:
+                    aborted = True
+                    abort_kind = "probe_error"
+                    reason = "soak error at %s: %s" % (fmt_offsets(final_offsets), e)
+                    break
+                total_probes += 1
+                soak_result = res
+                if res.get("latched"):
+                    latched = True
+                    aborted = True
+                    abort_kind = "latched"
+                    reason = "guard emergency latch appeared during soak at %s" % fmt_offsets(final_offsets)
+                    log("FAULT: " + reason)
+                    break
+                if res.get("global_fault"):
+                    aborted = True
+                    abort_kind = "global_fault"
+                    reason = "global fault during soak at %s: %s" % (fmt_offsets(final_offsets), res.get("global_fault"))
+                    log("FAULT: " + reason)
+                    break
+                failed = []
+                for idx in sorted(states):
+                    r = gpu_result(res, idx)
+                    entry = {
+                        "ok": bool(r.get("ok")), "max_temp": r.get("max_temp"),
+                        "max_power": r.get("max_power"), "faults": list(r.get("faults") or []),
+                    }
+                    metrics = fmt_metrics(entry)
+                    log("soak result: GPU%d +%d %s%s" % (
+                        idx, final_offsets[idx], "PASS" if entry["ok"] else "FAIL",
+                        (" " + metrics) if metrics else ""))
+                    if not entry["ok"]:
+                        failed.append((idx, entry))
+                if not failed:
+                    break
+                log("soak failed at %s" % fmt_offsets(final_offsets))
+                changed = False
+                for idx, entry in failed:
+                    s = states[idx]
+                    if s["chosen"] > start_offset:
+                        new = max(start_offset, s["chosen"] - backoff)
+                        if new < s["chosen"]:
+                            s["chosen"] = new
+                            s["status"] = "soak_backoff"
+                            s["reason"] = (s["reason"] + "; " if s["reason"] else "") + \
+                                ("soak failed at +%d (%s); backed off %d -> +%d" % (
+                                    final_offsets[idx], "; ".join(entry["faults"]) or "failure",
+                                    backoff, new))
+                            changed = True
+                            log("GPU%d soak failure backed off -> chosen +%d" % (idx, new))
+                if not changed or soak_attempt >= 1 or latched:
+                    aborted = True
+                    abort_kind = "soak_failed"
+                    reason = "soak failed after backoff at %s" % fmt_offsets(final_offsets)
+                    break
+                soak_attempt += 1
+                final_offsets = {idx: states[idx]["chosen"] for idx in states}
+                log("retry apply backed-off chosen offsets: %s" % fmt_offsets(final_offsets))
+                if apply_fn is not None:
+                    try:
+                        applied = bool(apply_fn(final_offsets))
+                    except Exception as e:
+                        log("backoff apply failed with error: %s" % e)
+                        applied = False
+                    if not applied:
+                        aborted = True
+                        abort_kind = "apply_failed"
+                        reason = "apply failed for soak-backoff offsets %s" % fmt_offsets(final_offsets)
+                        break
+                    applied_offsets = dict(final_offsets)
+    except KeyboardInterrupt:
+        interrupted = True
+        aborted = True
+        abort_kind = "interrupted"
+        reason = "interrupted by user"
+        log("calibrate interrupted; rolling back")
+
+    if not aborted:
+        chosen = {idx: states[idx]["chosen"] for idx in states}
+        log("calibrate OK: %s" % fmt_offsets(chosen))
+        return {
+            "ok": True, "latched": False, "aborted": False, "interrupted": False,
+            "states": states, "steps": steps, "chosen": chosen, "soak": soak_result,
+            "reason": "", "abort_kind": "", "applied_offsets": dict(applied_offsets or chosen),
+            "probes": total_probes,
+        }
+    return {
+        "ok": False, "latched": latched, "aborted": True, "interrupted": interrupted,
+        "states": states, "steps": steps,
+        "chosen": chosen_map(), "soak": soak_result, "reason": reason,
+        "abort_kind": abort_kind, "applied_offsets": (dict(applied_offsets) if applied_offsets else None),
+        "probes": total_probes,
+    }
+
+
+def rollback_targets(states, start_offset=None):
+    """Per-GPU rollback offsets from calibration state (last safe pass), or None."""
+    targets = {}
+    for idx in sorted(states):
+        s = states[idx]
+        if s.get("last_good") is not None:
+            targets[int(idx)] = int(s["last_good"])
+        elif s.get("chosen") is not None:
+            targets[int(idx)] = int(s["chosen"])
+        else:
+            return None
+    return targets
+
+
 def render_conf(conf_lines, gpu_count, timestamp=None):
     """Render the final undervolt.conf text for gpu_count (1-4) GPUs."""
     lines_map = dict(conf_lines)
     for i in range(gpu_count, 4):
         lines_map.pop("GPU%d_BDF" % i, None)
         lines_map.pop("GPU%d_PAYLOAD" % i, None)
+        lines_map.pop("GPU%d_OFFSET" % i, None)
     for k, v in CONF_DEFAULTS.items():
         lines_map.setdefault(k, v)
     lines_map["GPU_COUNT"] = str(gpu_count)
@@ -475,10 +849,10 @@ def cmd_autoconfig(args):
                 auto_dump = Path(DUMP_AUTODETECT_FMT % idx)
                 if auto_dump.is_file():
                     dumps[idx] = str(auto_dump)
-    warning = ("autoconfig: note: matching a vBIOS version does NOT guarantee the same safe offset "
-               "on every card (silicon variation). Start low (+%d GPU%d / +%d GPU%d), run verify + "
-               "stress, and raise only after clean runs." % (
-                   DEFAULT_GPU0_OFFSET, 0, DEFAULT_GPU1_OFFSET, 1))
+    warning = ("autoconfig: note: GPU numbering says nothing about silicon. The default floor is "
+               "uniform +%d for every card; matching a vBIOS version does NOT guarantee the same safe "
+               "offset on another GPU. Run 'sudo bee-undervolt calibrate' (or verify + stress) and "
+               "raise offsets only after clean runs." % DEFAULT_GPU0_OFFSET)
     tmp_dir = None
     try:
         if dumps:
@@ -923,6 +1297,497 @@ def cmd_stress(args):
     return rc
 
 
+def verify_gpu_against_ref(g, ref, timeout=180):
+    """Run deterministic verify for one GPU and compare against its stock reference."""
+    idx = int(g["index"])
+    p = run([str(STRESS_BIN), "--device", str(idx), "--mode", "verify", "--iters", "20000"], timeout=timeout)
+    j = parse_verify_line(p.stdout)
+    if p.returncode != 0:
+        return False, "verify rc=%s %s" % (p.returncode, (p.stderr or p.stdout or "")[-300:])
+    if not j or not isinstance(j, dict) or not j.get("ok"):
+        return False, "verify failed: ok=%s mem_errors=%s" % (
+            j.get("ok") if isinstance(j, dict) else None, j.get("mem_errors") if isinstance(j, dict) else None)
+    if j.get("mode") != "verify" or j.get("device") != idx:
+        return False, "verify report mode/device mismatch"
+    if not isinstance(ref, dict):
+        return False, "verify: no stock reference hashes for GPU UUID %s" % g.get("uuid")
+    for k in ("tc_hash", "fp64_hash", "mem_hash"):
+        if j.get(k) != ref.get(k):
+            return False, "verify MISMATCH %s: got %s expected %s" % (k, j.get(k), ref.get(k))
+    return True, ""
+
+
+def xid_gpu_index(line, gpus):
+    """Map an NVRM Xid line to a GPU index by its PCI BDF, or None if not attributable."""
+    m = re.search(r"PCI:([0-9A-Fa-f:.]+)", line or "")
+    if not m:
+        return None
+    bdf = norm_bdf(m.group(1))
+    for g in gpus:
+        if norm_bdf(g.get("pci.bus_id", "")) == bdf:
+            return int(g["index"])
+    return None
+
+
+def run_calibrate_probe(gpus, seconds, mem_mb, by_uuid, temp_line, soak=False):
+    """Time-bounded hard stress (mix/tc/mem phases) + verify + ECC/Xid/temp checks.
+
+    Returns {"ok": bool, "latched": bool, "global_fault": str|None,
+             "gpus": {idx: {"ok": bool, "faults": [...], "max_temp": float|None, "max_power": float|None}},
+             "elapsed": float}. Per-GPU faults are attributed by index; Xid is
+    attributed by PCI BDF when present, else treated as global.
+    """
+    t0 = time.monotonic()
+    seconds = float(seconds)
+    phases = ("mix", "tc", "mem") if seconds >= 1.5 else ("mix",)
+    per_phase = max(0.2, seconds / len(phases))
+    gpu_faults = {int(g["index"]): [] for g in gpus}
+    max_temp = {int(g["index"]): None for g in gpus}
+    max_power = {int(g["index"]): None for g in gpus}
+    latched = False
+    global_fault = None
+    guard_baseline = {}
+    if BASELINE.exists():
+        try:
+            guard_baseline = json.loads(BASELINE.read_text())
+        except Exception:
+            guard_baseline = {}
+    before_ecc = merge_ecc_baseline(ecc_state(gpus), gpus, guard_baseline)
+    start_ts = time.time()
+
+    for wl in phases:
+        if latched or global_fault or any(gpu_faults.values()):
+            break
+        procs = []
+        for g in gpus:
+            idx = int(g["index"])
+            cmd = [str(STRESS_BIN), "--device", str(idx), "--mode", "stress", "--workload", wl,
+                   "--seconds", "%.2f" % per_phase, "--mem-mb", str(mem_mb)]
+            try:
+                procs.append((idx, cmd, subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                                         stderr=subprocess.PIPE, text=True)))
+            except OSError as e:
+                gpu_faults[idx].append("failed to start stress: %s" % e)
+                terminate_procs(procs)
+                break
+        last_check = 0.0
+        while procs and any(p.poll() is None for _, _, p in procs):
+            time.sleep(0.2)
+            now = time.time()
+            if now - last_check < 0.5:
+                continue
+            last_check = now
+            live = collect_gpus()
+            if not live:
+                global_fault = "telemetry failure: nvidia-smi returned no GPUs"
+                terminate_procs(procs)
+                break
+            for g in live:
+                idx = int(g["index"])
+                try:
+                    t = float(g["temperature.gpu"])
+                    pwr = float(g["power.draw"])
+                    if max_temp.get(idx) is None or t > max_temp[idx]:
+                        max_temp[idx] = t
+                    if max_power.get(idx) is None or pwr > max_power[idx]:
+                        max_power[idx] = pwr
+                    if t >= temp_line:
+                        msg = "temp %.1fC >= %.1fC" % (t, temp_line)
+                        if msg not in gpu_faults.setdefault(idx, []):
+                            gpu_faults[idx].append(msg)
+                except Exception:
+                    pass
+            now_ecc = ecc_state(gpus)
+            if not now_ecc:
+                global_fault = "telemetry failure: ECC counters unavailable"
+                terminate_procs(procs)
+                break
+            for idx_s, vals in now_ecc.items():
+                old = before_ecc.get(idx_s)
+                if not old:
+                    continue
+                try:
+                    idx = int(idx_s)
+                    if int(float(vals[1])) > int(float(old[1])) or int(float(vals[3])) > int(float(old[3])):
+                        gpu_faults.setdefault(idx, []).append("new uncorrected ECC %s -> %s" % (old, vals))
+                    if int(float(vals[0])) > int(float(old[0])) or int(float(vals[2])) > int(float(old[2])):
+                        gpu_faults.setdefault(idx, []).append("new corrected ECC %s -> %s" % (old, vals))
+                    if int(float(vals[4])) > int(float(old[4])) or int(float(vals[5])) > int(float(old[5])) or \
+                            (vals[6].lower() == "yes" and old[6].lower() != "yes"):
+                        gpu_faults.setdefault(idx, []).append("new retired page/pending %s -> %s" % (old, vals))
+                except Exception:
+                    pass
+            xs = xid_lines_after(start_ts)
+            if xs:
+                line = xs[-1][:200]
+                idx = xid_gpu_index(line, gpus)
+                if idx is not None:
+                    gpu_faults.setdefault(idx, []).append("NVRM Xid: %s" % line)
+                else:
+                    global_fault = "NVRM Xid: %s" % line
+                terminate_procs(procs)
+                break
+            if EMERG_LOCK.exists():
+                latched = True
+                terminate_procs(procs)
+                break
+            if any(gpu_faults.values()):
+                terminate_procs(procs)
+                break
+        for idx, cmd, p in procs:
+            out, err, timed_out = finish_proc(p)
+            if latched or global_fault:
+                continue
+            if timed_out:
+                gpu_faults.setdefault(idx, []).append("stress did not exit after terminate; killed")
+            j = parse_verify_line(out)
+            had_fault = bool(gpu_faults.get(idx))
+            if j is None:
+                gpu_faults.setdefault(idx, []).append("missing BEE_STRESS_JSON report (workload %s)" % wl)
+            elif not j.get("ok", False) or j.get("mem_errors", 0) != 0:
+                gpu_faults.setdefault(idx, []).append(
+                    "stress report failure (%s): mem_errors=%s" % (wl, j.get("mem_errors")))
+            if p.returncode != 0 and not (p.returncode < 0 and (had_fault or any(gpu_faults.values()))):
+                gpu_faults.setdefault(idx, []).append(
+                    "stress rc=%s (%s) %s" % (p.returncode, wl, (err or out)[-200:]))
+
+    if not latched and not global_fault:
+        for g in gpus:
+            idx = int(g["index"])
+            if gpu_faults.get(idx):
+                continue
+            ok, detail = verify_gpu_against_ref(g, by_uuid.get(g.get("uuid")))
+            if not ok:
+                gpu_faults.setdefault(idx, []).append(detail)
+
+    gpu_res = {}
+    for g in gpus:
+        idx = int(g["index"])
+        faults = list(gpu_faults.get(idx, []))
+        if global_fault:
+            faults.append(global_fault)
+        if latched:
+            faults.append("guard emergency latch present")
+        gpu_res[idx] = {
+            "ok": not faults, "faults": faults,
+            "max_temp": max_temp.get(idx), "max_power": max_power.get(idx),
+        }
+    ok = (not latched) and (not global_fault) and all(r["ok"] for r in gpu_res.values())
+    return {
+        "ok": ok, "latched": latched, "global_fault": global_fault, "gpus": gpu_res,
+        "elapsed": time.monotonic() - t0,
+    }
+
+
+def cmd_calibrate(args):
+    start = int(args.start_offset)
+    max_off = int(args.max_offset)
+    step = int(args.step)
+    probe_s = float(args.probe_seconds)
+    soak_s = float(args.soak_seconds)
+    backoff = int(args.backoff)
+    plateau_w = float(args.plateau_w)
+    mem_mb = int(args.mem_mb or 512)
+    errs = []
+    if start < 1 or start > CALIBRATE_HARD_MAX_OFFSET:
+        errs.append("--start-offset must be 1..%d" % CALIBRATE_HARD_MAX_OFFSET)
+    if max_off < start or max_off > CALIBRATE_HARD_MAX_OFFSET:
+        errs.append("--max-offset must be >= --start-offset and <= %d" % CALIBRATE_HARD_MAX_OFFSET)
+    if step < 1:
+        errs.append("--step must be >= 1")
+    if not (probe_s > 0) or not (probe_s <= 120):
+        errs.append("--probe-seconds must be > 0 and <= 120")
+    if not (soak_s >= 0):
+        errs.append("--soak-seconds must be >= 0 (0 skips the final soak)")
+    if backoff < 0:
+        errs.append("--backoff must be >= 0")
+    if plateau_w < 0:
+        errs.append("--plateau-w must be >= 0")
+    if mem_mb < 1 or mem_mb > 16384:
+        errs.append("--mem-mb must be 1..16384")
+    if errs:
+        for e in errs:
+            print("calibrate: error: %s" % e, file=sys.stderr)
+        return 2
+    candidates = calibration_candidates(start, max_off, step)
+    if args.dry_run:
+        print("calibrate dry-run: plan only, no changes will be made")
+        gpus = collect_gpus()
+        print("  gpus: %s" % (("GPU0..GPU%d detected" % (len(gpus) - 1)) if gpus else "detected at runtime"))
+        print("  start=+%d max=+%d step=+%d probe=%.1fs soak=%.1fs backoff=%d plateau=%.2fW"
+              % (start, max_off, step, probe_s, soak_s, backoff, plateau_w))
+        print("  planned quick probes: %s" % ", ".join("+%d" % c for c in candidates))
+        print("  per step: generate per-GPU payloads from your own vBIOS dumps, apply via injector/apply, "
+              "run %s hard phases, verify hashes, check ECC/Xid/temp" % "/".join(("mix", "tc", "mem")))
+        print("  stop early: first failed probe -> last safe offset backed off %d for final selection; "
+              "power gain < %.2fW or temp/power limit -> stop stepping; max reached -> stop" % (backoff, plateau_w))
+        print("  final: apply chosen per-GPU offsets, run %.1fs soak%s, record GPUx_OFFSET/GPUx_PAYLOAD atomically in %s"
+              % (soak_s, "" if soak_s > 0 else " (skipped)", CONF))
+        print("  dry-run complete; nothing changed")
+        return 0
+    need_root()
+    ensure_stress_bin()
+    cfg = require_conf()
+    if EMERG_LOCK.exists():
+        sys.exit("calibrate: guard emergency lock present (%s); inspect logs and run "
+                 "'sudo bee-undervolt emergency-clear' (or uninstall + reboot) before calibrating" % EMERG_LOCK)
+    gpus = sorted(collect_gpus(), key=lambda x: int(x["index"]))
+    if not gpus:
+        sys.exit("calibrate: no GPUs visible")
+    busy = run([SMI, "--query-compute-apps=pid,process_name", "--format=csv,noheader"], timeout=5).stdout.strip()
+    if busy:
+        sys.exit("calibrate: GPU compute processes active:\n%s\nStop them first." % busy)
+    if not STOCK_HASHES.exists():
+        sys.exit("calibrate: no stock reference hashes at %s; run 'sudo bee-undervolt verify --save-stock' "
+                 "on stock firmware first (calibrate cannot detect silent arithmetic errors without it)" % STOCK_HASHES)
+    try:
+        ref_data = json.loads(STOCK_HASHES.read_text())
+        by_uuid = ref_data.get("by_uuid", {})
+        if not isinstance(by_uuid, dict):
+            raise ValueError("by_uuid is not an object")
+    except Exception as e:
+        sys.exit("calibrate: stock reference %s is unreadable: %s" % (STOCK_HASHES, e))
+    for g in gpus:
+        ref = by_uuid.get(g.get("uuid"))
+        if not isinstance(ref, dict) or any(not ref.get(k) for k in ("tc_hash", "fp64_hash", "mem_hash")):
+            sys.exit("calibrate: no stock reference hashes for GPU%s uuid %s; re-record with verify --save-stock on stock"
+                     % (g["index"], g.get("uuid")))
+    g_by_idx = {int(g["index"]): g for g in gpus}
+    dumps = {}
+    for idx in sorted(g_by_idx):
+        d = (getattr(args, "gpu%d_dump" % idx, "") or "") or cfg.get("GPU%d_VBIOS_DUMP" % idx, "") or ""
+        if not d:
+            auto = Path(DUMP_AUTODETECT_FMT % idx)
+            if auto.is_file():
+                d = str(auto)
+        if not d:
+            sys.exit("calibrate: missing vBIOS dump for GPU%d; pass --gpu%d-dump FILE or place your own "
+                     "dump at %s" % (idx, idx, DUMP_AUTODETECT_FMT % idx))
+        dp = Path(d).expanduser()
+        if not dp.is_file():
+            sys.exit("calibrate: vBIOS dump for GPU%d not found: %s" % (idx, dp))
+        dumps[idx] = str(dp.resolve())
+    builder = find_payload_builder()
+    if builder is None:
+        sys.exit("calibrate: payload generator %s not found (repo tools/ or installed %s)"
+                 % (PAYLOAD_BUILDER_NAME, PAYLOAD_BUILDER_INSTALLED))
+    try:
+        original_text = CONF.read_text()
+    except OSError as e:
+        sys.exit("calibrate: cannot read %s: %s" % (CONF, e))
+    conf_base_lines = parse_conf_template(original_text)
+    etc = Path("/etc/v100")
+    original_payloads = set(str(Path(v).resolve()) for k, v in cfg.items()
+                            if k.endswith("_PAYLOAD") and v)
+    overlay_backup = {}
+    for pstr in original_payloads:
+        try:
+            overlay_backup[pstr] = Path(pstr).read_bytes()
+        except OSError:
+            pass
+    generated_files = set()
+    temp_line = conf_float(cfg, "TEMP_SHUTDOWN_C", 79.0)
+    temp_limit = conf_float(cfg, "TEMP_HOT_C", 70.0)
+    power_cap = conf_float(cfg, "POWER_CAP_W", 200.0)
+    power_limit = power_cap * 0.97
+    log_lines = []
+    log_path = Path("/var/log/bee-undervolt-calibrate-%s.log"
+                    % datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S"))
+
+    def log(s):
+        print(s, flush=True)
+        log_lines.append(s)
+
+    def fmt_offsets(offs):
+        return " ".join("GPU%d=+%d" % (i, int(offs[i])) for i in sorted(offs))
+
+    def real_apply(offsets, label="candidate"):
+        tmp_dir = tempfile.mkdtemp(prefix="bee-undervolt-calib-")
+        try:
+            try:
+                generated = build_payloads_from_dumps(gpus, dumps, offsets, tmp_dir)
+            except UndervoltError as e:
+                log("apply: payload generation failed: %s" % e)
+                return False
+            new_lines = dict(conf_base_lines)
+            for idx in sorted(offsets):
+                dest = etc / ("gpu%d_vfe_plus%d.bin" % (idx, int(offsets[idx])))
+                ds = str(dest)
+                data = Path(generated[idx]).read_bytes()
+                if ds not in overlay_backup and dest.is_file():
+                    try:
+                        overlay_backup[ds] = dest.read_bytes()
+                    except OSError:
+                        pass
+                write_bytes_atomic(dest, data)
+                generated_files.add(ds)
+                g = g_by_idx[idx]
+                new_lines["GPU%d_BDF" % idx] = norm_bdf(g.get("pci.bus_id", ""))
+                new_lines["GPU%d_PAYLOAD" % idx] = ds
+                new_lines["GPU%d_OFFSET" % idx] = str(int(offsets[idx]))
+            write_atomic(CONF, render_conf(new_lines, len(gpus), utc_stamp()))
+        except (OSError, UndervoltError, KeyError) as e:
+            log("apply: failed to prepare payloads/config: %s" % e)
+            return False
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        try:
+            rc = cmd_apply(argparse.Namespace(force=False))
+        except SystemExit as e:
+            rc = e.code if isinstance(e.code, int) and e.code is not None else 2
+        if rc != 0:
+            log("apply: injector/apply failed rc=%s for %s offsets %s" % (rc, label, fmt_offsets(offsets)))
+            return False
+        log("applied %s offsets: %s" % (label, fmt_offsets(offsets)))
+        return True
+
+    def probe_fn(offsets, seconds, is_soak):
+        kind = "soak" if is_soak else "probe"
+        mb = max(mem_mb, 1024) if is_soak else mem_mb
+        log("%s running %.1fs at %s (hard mix/tc/mem phases, mem_mb=%d, then verify)"
+            % (kind, float(seconds), fmt_offsets(offsets), mb))
+        res = run_calibrate_probe(gpus, seconds, mb, by_uuid, temp_line, soak=is_soak)
+        for idx in sorted(res["gpus"]):
+            r = res["gpus"][idx]
+            log("  %s GPU%d: %s temp=%s power=%s%s" % (
+                kind, idx, "PASS" if r["ok"] else "FAIL",
+                ("%.1fC" % r["max_temp"]) if r["max_temp"] is not None else "n/a",
+                ("%.1fW" % r["max_power"]) if r["max_power"] is not None else "n/a",
+                (" faults=" + "; ".join(r["faults"])) if r["faults"] else ""))
+        if res["latched"]:
+            log("  %s: guard emergency latch appeared; will NOT auto-clear it" % kind)
+        if res["global_fault"]:
+            log("  %s: global fault: %s" % (kind, res["global_fault"]))
+        return res
+
+    def restore_files():
+        try:
+            write_atomic(CONF, original_text)
+        except OSError as e:
+            log("warning: could not restore %s: %s" % (CONF, e))
+        for path, data in overlay_backup.items():
+            try:
+                write_bytes_atomic(Path(path), data)
+            except OSError as e:
+                log("warning: could not restore original payload %s: %s" % (path, e))
+        for path in list(generated_files):
+            if path not in original_payloads:
+                try:
+                    Path(path).unlink()
+                except OSError:
+                    pass
+
+    def apply_original_after_restore():
+        missing = [p for p in original_payloads if not Path(p).is_file()]
+        if missing:
+            log("rollback: original payload file(s) missing: %s; cannot re-apply original config automatically"
+                % ", ".join(sorted(missing)))
+            return False
+        try:
+            rc = cmd_apply(argparse.Namespace(force=False))
+        except SystemExit as e:
+            rc = e.code if isinstance(e.code, int) and e.code is not None else 2
+        log("rollback: re-applied original config rc=%s" % rc)
+        return rc == 0
+
+    started = time.monotonic()
+    result = None
+    try:
+        result = run_calibration(
+            sorted(g_by_idx), start, max_off, step, probe_s, soak_s,
+            backoff=backoff, plateau_w=plateau_w, temp_limit=temp_limit, power_limit=power_limit,
+            apply_fn=lambda offs: real_apply(offs, "candidate"), probe_fn=probe_fn, log_fn=log)
+    except KeyboardInterrupt:
+        log("calibrate: interrupted by user")
+        result = {"ok": False, "latched": EMERG_LOCK.exists(), "interrupted": True, "aborted": True,
+                  "states": {}, "steps": [], "chosen": {}, "reason": "interrupted"}
+    elapsed = time.monotonic() - started
+    rc = 0
+    if result and result.get("ok"):
+        chosen = result["chosen"]
+        final_lines = dict(conf_base_lines)
+        chosen_paths = set()
+        missing = []
+        for idx in sorted(chosen):
+            off = int(chosen[idx])
+            dest = etc / ("gpu%d_vfe_plus%d.bin" % (idx, off))
+            if not dest.is_file():
+                missing.append(str(dest))
+            chosen_paths.add(str(dest))
+            final_lines["GPU%d_BDF" % idx] = norm_bdf(g_by_idx[idx].get("pci.bus_id", ""))
+            final_lines["GPU%d_PAYLOAD" % idx] = str(dest)
+            final_lines["GPU%d_OFFSET" % idx] = str(off)
+        if missing:
+            log("calibrate ERROR: chosen payload file(s) missing: %s" % ", ".join(missing))
+            rc = 2
+        else:
+            try:
+                write_atomic(CONF, render_conf(final_lines, len(gpus), utc_stamp()))
+            except OSError as e:
+                log("calibrate ERROR: could not write %s: %s" % (CONF, e))
+                rc = 2
+        if rc == 0:
+            for path in list(generated_files):
+                if path not in chosen_paths and path not in original_payloads:
+                    try:
+                        Path(path).unlink()
+                    except OSError:
+                        pass
+            log("calibrate DONE in %.1fs: chosen %s" % (elapsed, fmt_offsets(chosen)))
+            log("chosen per-GPU offsets recorded in %s; guard/deadman active=%s"
+                % (CONF, systemd_active("v100-dual-health.service")))
+    else:
+        rc = 130 if result and result.get("interrupted") else 2
+        latched = bool(result and result.get("latched")) or EMERG_LOCK.exists()
+        reason = result.get("reason") if result else "calibration failed"
+        abort_kind = (result.get("abort_kind") if result else "") or "error"
+        log("calibrate FAILED/aborted after %.1fs (%s): %s" % (elapsed, abort_kind, reason))
+        states = result.get("states") if result else {}
+        applied = (result.get("applied_offsets") if result else None) or {}
+        applied_paths = set(str(etc / ("gpu%d_vfe_plus%d.bin" % (idx, int(off))))
+                            for idx, off in applied.items())
+        if latched or abort_kind == "latched":
+            log("guard emergency latch present: NOT auto-clearing and NOT re-applying; inspect "
+                "/var/log/v100-emergency-latest.log and /var/log/v100-guard.log, then run "
+                "'sudo bee-undervolt emergency-clear' or 'sudo bee-undervolt uninstall --yes' + reboot")
+            restore_files()
+        elif result and result.get("interrupted"):
+            targets = rollback_targets(states, start) if states else None
+            if targets is not None and all(k in targets for k in g_by_idx):
+                log("interrupted: rolling back to last safe offsets: %s" % fmt_offsets(targets))
+                if not real_apply(targets, "rollback"):
+                    log("warning: rollback apply failed; restoring original config")
+                    restore_files()
+                    if original_payloads & applied_paths:
+                        log("rollback: original config points at the last applied candidate payload; "
+                            "NOT re-applying it. Reboot or uninstall to restore stock before retrying.")
+                    else:
+                        apply_original_after_restore()
+            else:
+                restore_files()
+                if original_payloads & applied_paths:
+                    log("abort (interrupted): original config points at the last applied candidate payload; "
+                        "NOT re-applying it. Reboot or uninstall to restore stock before retrying.")
+                else:
+                    log("abort (interrupted): restored original config; re-applying original payloads")
+                    apply_original_after_restore()
+        else:
+            restore_files()
+            if original_payloads & applied_paths:
+                log("abort (%s): original config points at the failed candidate payload %s; NOT re-applying it. "
+                    "Reboot (or 'sudo bee-undervolt uninstall --yes' + reboot) to restore stock before retrying."
+                    % (abort_kind, ", ".join(sorted(original_payloads & applied_paths))))
+            else:
+                log("abort (%s): restored original config; re-applying original payloads" % abort_kind)
+                apply_original_after_restore()
+    try:
+        log_path.write_text("\n".join(log_lines) + "\n")
+        print("log: %s" % log_path, flush=True)
+    except OSError as e:
+        print("warning: could not write log %s: %s" % (log_path, e), flush=True)
+    return rc
+
+
 def restart_guard_units():
     fails = []
     for u in UNITS_START_AFTER_APPLY:
@@ -1009,6 +1874,20 @@ def cmd_emergency_clear(args):
             msg = "GPU%s power limit set failed: %s" % (g["index"], (p.stderr or p.stdout).strip())
             print("warning: " + msg)
             failures.append(msg)
+    # Re-run protection/configure so the guard records a fresh baseline from the
+    # current ECC/Xid state. Without this, persistent aggregate ECC counters from
+    # the fault immediately re-latch the emergency lock on health restart.
+    p = run(["systemctl", "restart", "v100-dual-protection.service"], timeout=30)
+    if p.returncode != 0:
+        failures.append("restart v100-dual-protection.service failed: %s" % (p.stderr or p.stdout).strip())
+    else:
+        time.sleep(1)
+        if EMERG_LOCK.exists():
+            try:
+                EMERG_LOCK.unlink()
+                print("removed emergency lock recreated during protection reconfigure")
+            except OSError as e:
+                failures.append("cannot remove recreated %s: %s" % (EMERG_LOCK, e))
     for u in ("v100-dual-health.service", "v100-deadman.timer"):
         p = run(["systemctl", "start", u], timeout=25)
         if p.returncode != 0:
@@ -1112,6 +1991,36 @@ def build_parser():
     pa = sub.add_parser("apply", help="apply payload now via RAM registry injection")
     pa.add_argument("--force", action="store_true")
     pa.set_defaults(func=cmd_apply)
+    pc = sub.add_parser("calibrate",
+                        help="smart VFE offset calibration: quick probes from +100 upward, back off on fault/plateau, final soak")
+    pc.add_argument("--start-offset", type=int, default=CALIBRATE_DEFAULT_START,
+                    help="uniform starting floor for every GPU (default +%d)" % CALIBRATE_DEFAULT_START)
+    pc.add_argument("--max-offset", type=int, default=CALIBRATE_DEFAULT_MAX,
+                    help="safe ceiling for stepping (default +%d; explicit higher allowed up to +%d)"
+                    % (CALIBRATE_DEFAULT_MAX, CALIBRATE_HARD_MAX_OFFSET))
+    pc.add_argument("--step", type=int, default=CALIBRATE_DEFAULT_STEP,
+                    help="offset increment per quick probe (default +%d)" % CALIBRATE_DEFAULT_STEP)
+    pc.add_argument("--backoff", type=int, default=CALIBRATE_DEFAULT_BACKOFF,
+                    help="safety margin subtracted from last safe offset after a fault/soak failure (default %d)"
+                    % CALIBRATE_DEFAULT_BACKOFF)
+    pc.add_argument("--probe-seconds", type=float, default=CALIBRATE_DEFAULT_PROBE_SECONDS,
+                    help="quick per-step probe duration in seconds split over mix/tc/mem phases (default %.1f)"
+                    % CALIBRATE_DEFAULT_PROBE_SECONDS)
+    pc.add_argument("--soak-seconds", type=float, default=CALIBRATE_DEFAULT_SOAK_SECONDS,
+                    help="final soak duration in seconds at chosen offsets; 0 skips (default %.1f)"
+                    % CALIBRATE_DEFAULT_SOAK_SECONDS)
+    pc.add_argument("--plateau-w", type=float, default=CALIBRATE_DEFAULT_PLATEAU_W,
+                    help="stop stepping when power gain vs previous step is below this many watts (default %.1fW)"
+                    % CALIBRATE_DEFAULT_PLATEAU_W)
+    pc.add_argument("--mem-mb", type=int, default=512,
+                    help="HBM integrity buffer for quick probes (soak uses at least 1024; default 512)")
+    pc.add_argument("--dry-run", action="store_true",
+                    help="print the planned calibration steps without changing anything")
+    for i in range(4):
+        pc.add_argument("--gpu%d-dump" % i, default="",
+                        help="your own full vBIOS dump for GPU%d (default auto-detect %s)"
+                        % (i, DUMP_AUTODETECT_FMT % i))
+    pc.set_defaults(func=cmd_calibrate)
     sub.add_parser("persist", help="enable the 4 boot units after a successful try-before-boot install").set_defaults(func=cmd_persist)
     sub.add_parser("emergency-clear", help="clear guard emergency lock + restore power cap").set_defaults(func=cmd_emergency_clear)
     pu = sub.add_parser("uninstall", help="disable boot injection/guard services")
