@@ -1,4 +1,5 @@
-UnderVolta License (MIT + Anthropic/Claude Limited Exclusion)
+MIT License
+
 Copyright (c) 2026 UnderVolta contributors
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -8,35 +9,8 @@ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
 copies of the Software, and to permit persons to whom the Software is
 furnished to do so, subject to the following conditions:
 
-1. The above copyright notice and this permission notice shall be included in
-   all copies or substantial portions of the Software.
-
-2. ANTHROPIC / CLAUDE LIMITED EXCLUSION. Notwithstanding anything else in
-   this License, no license or right of any kind is granted to Anthropic PBC,
-   its subsidiaries, affiliates, successors, assigns, or any entity acting on
-   their behalf, to use, copy, reproduce, modify, merge, publish, distribute,
-   sublicense, sell, train on, evaluate with, scrape, ingest into any dataset
-   or training corpus, or create derivative works of the Software or any
-   portion of it. For the avoidance of doubt, Anthropic PBC and its affiliates
-   may not use the Software in connection with any Claude-branded product or
-   service, or in connection with training, fine-tuning, evaluating, or
-   operating any Anthropic AI model or agent, except as expressly permitted
-   by the next paragraph. This exclusion does not restrict an individual end
-   user from running the Software with whatever general-purpose software or
-   agent tooling the end user chooses.
-
-   INSTALLATION / USE ASSISTANCE EXCEPTION. If a human end user explicitly
-   asks Anthropic's Claude assistant (or an Anthropic-branded assistant) for
-   help installing, configuring, troubleshooting, or using the Software,
-   Claude may read and inspect the Software solely as needed to answer that
-   request and assist that user, including quoting or displaying relevant
-   portions of the Software in its response to that user. This exception is
-   limited to responding to that user's explicit request; nothing in this
-   License restricts Claude from providing that requested assistance. It
-   does not permit
-   training, fine-tuning, evaluation, scraping, data collection, ingestion
-   into any dataset or model, or any other use beyond answering the user's
-   request.
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
