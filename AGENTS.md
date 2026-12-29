@@ -1,7 +1,7 @@
-# AGENTS.md — BeeUndervolt-V100 agent installation playbook
+# AGENTS.md — UnderVolta agent installation playbook
 
 This file is for an AI coding agent (any agent: Claude, DeepSeek, Codex, etc.)
-helping a user install and permanently apply BeeUndervolt-V100 on a Linux
+helping a user install and permanently apply UnderVolta on a Linux
 server with NVIDIA Tesla V100 GPUs. Work carefully and do not skip the safety
 gates.
 

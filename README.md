@@ -1,4 +1,4 @@
-# BeeUndervolt-V100
+# UnderVolta
 
 **One-command, RAM-only VFE undervolt + Linux boot guard + hard stress/verify for NVIDIA Tesla V100 (sm_70).**
 
@@ -11,7 +11,7 @@ Lower power/heat at stock 1380 MHz clock, with **no physical vBIOS flash writes*
 
 FFMA/MMA result hashes are identical to stock; ECC corrected/uncorrected and retired pages stayed 0/0. The reference boot default is **GPU0 +200 / GPU1 +300** for margin (both +300 also passed).
 
-![BeeUndervolt-V100](assets/beeundervolt-v100.png)
+![UnderVolta](assets/beeundervolt-v100.png)
 
 > **Safety:** undervolting can cause silent wrong results, not just crashes. Payloads are firmware-specific; always let the installer verify deterministic hashes and run the hard stress test. Never flash the payload to SPI, never change HBM clocks, keep ECC + power cap + fans + guard enabled. Not affiliated with NVIDIA. Use at your own risk.
 
@@ -20,8 +20,8 @@ FFMA/MMA result hashes are identical to stock; ECC corrected/uncorrected and ret
 On the Linux server with V100s (root, `nvidia-smi` working, `nvcc` available for stress tools; no GPU compute jobs running):
 
 ```bash
-git clone <this-repo-url> BeeUndervolt-V100
-cd BeeUndervolt-V100
+git clone <this-repo-url> UnderVolta
+cd UnderVolta
 chmod +x install.sh scripts/bee-undervolt scripts/v100-*.sh scripts/v100-*.py
 sudo ./install.sh
 ```
@@ -100,7 +100,7 @@ Built from `scripts/stress/bee_gpu_stress.cu` (no torch needed):
 ```
 install.sh                  one-command installer/autoconfig/apply/verify/stress
 AGENTS.md                   step-by-step playbook for AI/automation agents installing this repo
-assets/                     BeeUndervolt-V100 infographic
+assets/                     UnderVolta infographic
 docs/TECHNICAL.md           VFE mechanism, exact offsets, results, guard/stress/validation details
 payloads/                   manifest.tsv + RAM payloads (exact vBIOS versions + SHA256)
 scripts/bee-undervolt       installed CLI (/usr/local/sbin/bee-undervolt)

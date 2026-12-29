@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# BeeUndervolt-V100 one-command installer.
+# UnderVolta one-command installer.
 #   sudo ./install.sh
 # Auto-detects V100 GPUs + vBIOS versions, installs the RAM-only undervolt
 # boot service, the Linux boot guard + deadman, a runnable CLI, and a harder
@@ -87,7 +87,7 @@ if [ "$APPLY_NOW" = 1 ] && [ "$FORCE" != 1 ]; then
   fi
 fi
 
-echo "== BeeUndervolt-V100 installer =="
+echo "== UnderVolta installer =="
 echo "repo: $REPO_DIR"
 
 # 1) Install payloads, config template, scripts and units.

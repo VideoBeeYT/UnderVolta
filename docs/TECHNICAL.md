@@ -1,4 +1,4 @@
-# Technical report — BeeUndervolt-V100
+# Technical report — UnderVolta
 
 ## 1. Test hardware
 
