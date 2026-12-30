@@ -6,7 +6,7 @@
 
 **Support this project:** Please click **Star** and **Watch** on this repository so it ranks higher on GitHub and gets recommended to more people. That's the least you can do to support my work!
 
-**Easiest way to install: let an AI agent do it.** Hand [AGENTS.md](AGENTS.md) to **Codex**, **Claude Code**, or **OpenCode (DeepSeek)** and tell it to follow the playbook to install, validate, stress-test and (optionally) persist UnderVolta. It handles pre-flight checks, vBIOS payload creation, fan setup, soak/verify and recovery — far easier than doing it manually, and it refuses unsafe steps.
+**Easiest way to install: let an AI agent do it.** Hand [AGENTS.md](AGENTS.md) to **Codex**, **Claude Code**, or **OpenCode (DeepSeek)** and tell it to follow the playbook to install, validate, stress-test and (optionally) persist UnderVolta. It handles pre-flight checks, vBIOS payload creation, fan setup, soak/verify and recovery - far easier than doing it manually, and it refuses unsafe steps.
 
 ![UnderVolta](assets/undervolta.png)
 
@@ -38,7 +38,7 @@ offset. Full panic-free guide with exact commands and expected outputs:
 
 **Test conditions:** 2x Tesla V100-PCIE-16GB, SM clock locked at 1380 MHz, HBM 877 MHz stock, 200 W power cap, 85% fans on a Fintek F71889A motherboard controller. Only two cards and a limited number of runs; results vary by card, workload and ambient. We do not promise 20% on every job.
 
-Power-saving numbers below are **short-load estimates** (60 s full Tensor Core screen, `stress_clock.py`), not guaranteed sustained savings. Stability is checked separately with a full hard soak (300 s on our rig; **we now recommend at least 600 s** before trusting an offset ? see below).
+Power-saving numbers below are **short-load estimates** (60 s full Tensor Core screen, `stress_clock.py`), not guaranteed sustained savings. Stability is checked separately with a full hard soak (**600 s default** ? see below).
 
 | GPU | vBIOS | Running offset | Short-load power (stock -> offset) | Short-test saving |
 | --- | --- | ---: | --- | ---: |
@@ -51,13 +51,12 @@ The reference rig now runs **GPU0 +200 / GPU1 +200**. The old +300 values (88 W 
 
 **300 s hard soak at final rig offsets GPU0 +200 / GPU1 +200:** `STRESS OK` (6 phases x 50 s: mix/tc/mem x2), 0 ECC/Xid/memory errors, deterministic hashes identical to stock on both GPUs (`max_temp=65.0 C`, `max_power=191.9 W`). Under this artificial 100% hard stress, temperature reached the guard's 65 C warm tier, which temporarily lowered the power cap to 130 W and restored 200 W after cooldown; this is expected guard thermal protection, not a GPU fault. Treat this as a guard-protected stability pass, not a full-200 W steady thermal benchmark.
 
-> **Soak longer before trusting an offset: 600 s recommended.** A V100 with add-on fans can take well over five minutes to reach steady heatsink/board temperature, and undervolt faults often show up only once the card is fully heat-soaked. Run a **600 s** hard soak (or longer) before trusting/persisting an offset, and also test a **long prefill workload and a long decode workload separately**: prefill is compute-heavy while decode is memory-heavy, and an offset that is stable in one can fail in the other. The current CLI calibration default soak is 300 s ? pass `--soak-seconds 600` explicitly until the default is raised.
+> **Soak default: 600 s.** A V100 with add-on fans can take well over five minutes to reach steady heatsink/board temperature, and undervolt faults often show up only once the card is fully heat-soaked. The default soak is **600 s** (calibration final soak and `stress --hard` examples below). Also test a **long prefill workload and a long decode workload separately**: prefill is compute-heavy while decode is memory-heavy, and an offset that is stable in one can fail in the other.
 
 **Uniform default +100 for every card.** GPU index says nothing about silicon
 quality, so every GPU starts at the same +100 floor. A matching vBIOS does
-**not** mean an offset is safe. Use smart calibration with a full **600 s** final
-soak (`sudo ./install.sh --calibrate --soak-seconds 600` or `sudo bee-undervolt calibrate --soak-seconds 600`;
-the current CLI default is 300 s) or run a full 600 s soak before persisting
+**not** mean an offset is safe. Use smart calibration with its default full **600 s** final soak
+(`sudo ./install.sh --calibrate` or `sudo bee-undervolt calibrate`) or run a full 600 s soak before persisting
 or raising. `--soak-seconds 60` is available for a faster, less conservative
 run. Also run a real long prefill and a real long decode workload separately
 before trusting an offset.
@@ -67,7 +66,7 @@ before trusting an offset.
 - Builds a per-GPU VBIOS payload **locally from your own vBIOS dump** and loads it only into the NVIDIA driver's RAM registry (`vbios=`) before adapters initialize. No modified firmware is shipped; physical flash is never written.
 - Shifts the VFE voltage/frequency curve for lower voltage at stock clocks (V100 SM 1380 lock; V100S keeps its own auto/boost clocks). HBM is never changed: V100 stays 877 MHz, V100S stays ~1107 MHz.
 - **Try before boot:** default install applies the RAM override for the current boot only, verifies and hard-stresses; persistent boot units stay disabled until you run `persist`. A reboot restores stock.
-- Smart `calibrate` searches offsets per GPU with 15 s screening probes, stops on plateau/fault/limits, applies a 50 safety backoff (one full +50 step) on every stop, then runs a final soak (600 s recommended via `--soak-seconds 600`; current CLI default 300 s).
+- Smart `calibrate` searches offsets per GPU with 15 s screening probes, stops on plateau/fault/limits, applies a 50 safety backoff (one full +50 step) on every stop, then runs a final soak (default 600 s).
 - Installs the `bee-undervolt` CLI and opt-in boot guard/deadman (100 ms ECC watcher, thermal/Xid monitoring, emergency latch, no auto poweroff).
 
 ![Passive dual-slot Tesla V100 PCIe with RAM-only undervolt callouts](assets/v100-gpu.png)
@@ -85,7 +84,7 @@ Both are Volta GV100 (`sm_70`) and use the same RAM-only VFE mechanism, with dif
 
 - V100 behavior is as documented here (`SM 1380` lock, `200 W` cap, HBM `877 MHz`).
 - V100S is **not in our reference vBIOS manifest and we have no V100S hardware on our test rig**. No measured V100S power-savings claims are made. Dump your own V100S vBIOS, check it with `--check-dump`, and build payloads locally (`tools/build_vfe_payload.py` / `--gpuN-dump` / explicit payloads). Unknown/unsupported V100S layouts still fail closed.
-- The uniform **+100** offset floor applies to both models, but V100S undervolt settings are **untested on our rig**: use `verify`, hard stress and `--calibrate` (300 s soak default) before persisting; start conservative and back off on any anomaly.
+- The uniform **+100** offset floor applies to both models, but V100S undervolt settings are **untested on our rig**: use `verify`, hard stress and `--calibrate` (600 s soak default) before persisting; start conservative and back off on any anomaly.
 - Mixed V100 + V100S systems are handled **per card**: each card needs its own vBIOS dump and gets its own payload and per-GPU offset; the guard applies per-card model settings via `V100_POWER_CAP_W=200` / `V100_SM_CLOCK_LOCK=1380,1380` and `V100S_POWER_CAP_W=250` / `V100S_SM_CLOCK_LOCK=skip` (no lock; `-rgc` releases any prior lock). Reference manifest rows cover only our two V100 cards.
 
 ## Prerequisites
@@ -147,7 +146,7 @@ If backups are at `/etc/v100/gpu0_vbios_backup.rom` and `gpu1_vbios_backup.rom`,
 
 ```bash
 sudo ./install.sh --gpu0-dump /etc/v100/gpu0_vbios_backup.rom --gpu1-dump /etc/v100/gpu1_vbios_backup.rom --calibrate
-# optional: --soak-seconds 300 (default; 60 = faster, less conservative)
+# optional: --soak-seconds 600 (default; 60 = faster, less conservative)
 #           --max-offset 250 (default; explicit up to 500, must be >= 100)
 # after an already-installed try: sudo bee-undervolt calibrate [--soak-seconds S] [--max-offset N]
 ```
@@ -160,11 +159,11 @@ hash/ECC/Xid/temp/memory fault. **Every stop (including plateau, limits and
 reached-max) applies a 50 safety backoff, one full +50 step** (`chosen =
 max(+100, candidate - 50)`), so calibration never selects the exact top tested offset without margin;
 a fault backs off 50 (one full step) from the last safe offset, and floor failure aborts. Final
-soak recommendation is **600 s** (`--soak-seconds 600`; `60` is faster/less conservative,
-`0` skips; current CLI default is 300 s); soak failure backs off 50 and retries once (still failing aborts).
+soak default is **600 s** (`--soak-seconds`; `60` is faster/less conservative,
+`0` skips); soak failure backs off 50 and retries once (still failing aborts).
 It writes chosen per-GPU payloads/offsets to `/etc/v100/undervolt.conf` and
 leaves the chosen RAM override applied for this boot. With defaults expect
-roughly **6-8 minutes** with the current 300 s default soak (up to four 15 s screening probes at the default max +250 + apply/verify overhead + 300 s soak), or about **11-13 minutes** with `--soak-seconds 600`; `--soak-seconds 60` takes roughly 3 minutes. Screening probes are only a quick filter; the final soak is the safety gate. Probe seconds, step,
+roughly **11-13 minutes** (up to four 15 s screening probes at the default max +250 + apply/verify overhead + decisive 600 s soak); `--soak-seconds 60` takes roughly 3 minutes. Screening probes are only a quick filter; the final soak is the safety gate. Probe seconds, step,
 backoff and plateau threshold are tunable in `bee-undervolt calibrate --help`.
 `--calibrate` needs own dumps for every detected GPU and cannot be combined with
 `--offset`/`--gpu*-offset`, `--gpuN-payload`, or `--no-apply`; boot units stay
@@ -209,7 +208,7 @@ sudo bee-undervolt uninstall --yes
 | `status` | GPU, vBIOS, power, ECC, services, guard heartbeat, emergency lock, fan mode/effective PWM |
 | `verify` | Compare TC/FP64/HBM hashes with the saved stock reference (save while stock with `--save-stock`) |
 | `stress` | Hard 6-phase stress test with ECC/Xid/temperature/memory checks + final `verify` (refuses if an emergency latch is active) |
-| `calibrate` | Smart per-GPU offset search from uniform +100 floor: +50 steps, 15 s screening probes, plateau/fault stop, 50 backoff (one full step) on every stop, 600 s recommended final soak (current CLI default 300 s; `--soak-seconds 600`), `--max-offset` default 250/max 500, `--dry-run`, `--help` |
+| `calibrate` | Smart per-GPU offset search from uniform +100 floor: +50 steps, 15 s screening probes, plateau/fault stop, 50 backoff (one full step) on every stop, 600 s default final soak (`--soak-seconds`), `--max-offset` default 250/max 500, `--dry-run`, `--help` |
 | `apply` | Apply the RAM override now (starts guard transiently; does not enable boot persistence) |
 | `fan` | Show or set normal fan mode: `quiet` 85% default (PWM 217), `max` 100% (PWM 255) for hot cards, or `custom --pwm N` (0-255); `--dry-run` previews; emergency/critical paths always force 100% |
 | `persist` | Enable the four boot units after validation (`install.sh --persist` also does this after success) |
@@ -264,7 +263,7 @@ Config: `/etc/v100/undervolt.conf`. Logs: `/var/log/v100-vfe-undervolt.log`, `/v
 
 ## Harder stress test
 
-`sudo bee-undervolt stress --hard --seconds 600` runs six alternating phases on every GPU: `mix` (Tensor Core + FFMA + FP64 + ALU + HBM pattern), `tc` (compute only plus an extra voltage-droop kernel), and `mem` (HBM pattern integrity only), with a default 2 GiB HBM buffer. It checks ECC/retired pages, new Xid events, temperature, memory errors, and the guard lock every 0.5 s, records max temp/power and min SM clock, refuses to start while an emergency latch is active, fails on any fault, and ends with a deterministic hash `verify`. A **600 s soak** is strongly recommended before persisting or raising offsets (our +300 GPU1 failed after ~94 s in an earlier 300 s soak). Also exercise a real long prefill workload and a long decode workload separately: prefill is compute-heavy while decode is memory-heavy, and an offset stable in one can fail in the other.
+`sudo bee-undervolt stress --hard --seconds 600` runs six alternating phases on every GPU: `mix` (Tensor Core + FFMA + FP64 + ALU + HBM pattern), `tc` (compute only plus an extra voltage-droop kernel), and `mem` (HBM pattern integrity only), with a default 2 GiB HBM buffer. It checks ECC/retired pages, new Xid events, temperature, memory errors, and the guard lock every 0.5 s, records max temp/power and min SM clock, refuses to start while an emergency latch is active, fails on any fault, and ends with a deterministic hash `verify`. The default soak is **600 s** before persisting or raising offsets (our +300 GPU1 failed after ~94 s in an earlier 300 s soak). Also exercise a real long prefill workload and a long decode workload separately: prefill is compute-heavy while decode is memory-heavy, and an offset stable in one can fail in the other.
 
 ## Revert
 

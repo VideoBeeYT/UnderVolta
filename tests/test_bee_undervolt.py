@@ -329,7 +329,7 @@ class BeeUndervoltTests(unittest.TestCase):
         self.assertEqual(a.max_offset, 250)
         self.assertEqual(a.step, 50)
         self.assertEqual(a.probe_seconds, 15.0)
-        self.assertEqual(a.soak_seconds, 300.0)
+        self.assertEqual(a.soak_seconds, 600.0)
         self.assertEqual(a.backoff, 50)
         self.assertEqual(a.plateau_w, 2.5)
         self.assertFalse(a.dry_run)
@@ -885,7 +885,7 @@ GPU_NAME_MATCH=V100
                            capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("calibrate dry-run: plan only, no changes will be made", r.stdout)
-        self.assertIn("start=+100 max=+250 step=+50 probe=15.0s soak=300.0s backoff=50", r.stdout)
+        self.assertIn("start=+100 max=+250 step=+50 probe=15.0s soak=600.0s backoff=50", r.stdout)
         self.assertIn("+100, +150, +200, +250", r.stdout)
         self.assertIn("dry-run complete; nothing changed", r.stdout)
         r = subprocess.run([sys.executable, str(SCRIPT), "calibrate", "--dry-run",

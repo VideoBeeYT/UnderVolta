@@ -4,7 +4,7 @@
 Typical use:
   sudo bee-undervolt status
   sudo bee-undervolt verify
-  sudo bee-undervolt stress --hard --seconds 300
+  sudo bee-undervolt stress --hard --seconds 600
   sudo bee-undervolt apply
   sudo bee-undervolt emergency-clear
   sudo bee-undervolt uninstall
@@ -79,7 +79,7 @@ CALIBRATE_DEFAULT_MAX = 250
 CALIBRATE_DEFAULT_STEP = 50
 CALIBRATE_DEFAULT_BACKOFF = 50
 CALIBRATE_DEFAULT_PROBE_SECONDS = 15.0
-CALIBRATE_DEFAULT_SOAK_SECONDS = 300.0
+CALIBRATE_DEFAULT_SOAK_SECONDS = 600.0
 CALIBRATE_DEFAULT_PLATEAU_W = 2.5
 CALIBRATE_HARD_MAX_OFFSET = 500
 PERSIST_UNITS = [
@@ -2192,7 +2192,7 @@ def cmd_emergency_clear(args):
     print("emergency lock cleared; power cap restored to %s W; guard baseline refreshed; "
           "v100-dual-protection, v100-dual-health and v100-deadman.timer active" % cap)
     print("Next: inspect /var/log/v100-emergency-latest.log and 'nvidia-smi -q -d ECC,PAGE_RETIREMENT'.")
-    print("Then run 'sudo bee-undervolt verify' and 'sudo bee-undervolt stress --hard --seconds 300'.")
+    print("Then run 'sudo bee-undervolt verify' and 'sudo bee-undervolt stress --hard --seconds 600'.")
     print("If the fault recurs at this offset, lower it with 'sudo bee-undervolt calibrate' or revert "
           "to stock: sudo bee-undervolt uninstall --yes && sudo reboot.")
     return 0

@@ -702,7 +702,7 @@ Installed (TRY/current-boot only; nothing was applied and no boot unit was enabl
 To test the RAM undervolt now (this boot only):
   sudo bee-undervolt apply
   sudo bee-undervolt verify
-  sudo bee-undervolt stress --hard --seconds 300
+  sudo bee-undervolt stress --hard --seconds 600
 If verify + stress pass and you accept the risk:
   sudo bee-undervolt persist
 Reboot restores stock firmware.
@@ -766,7 +766,7 @@ if [ "$STRESS_OK" = 1 ]; then
       rollback_services "hard stress test failed"
     fi
   else
-    echo "-- skipping hard stress (--stress-seconds 0); run 'sudo bee-undervolt stress --hard --seconds 300' before persisting"
+    echo "-- skipping hard stress (--stress-seconds 0); run 'sudo bee-undervolt stress --hard --seconds 600' before persisting"
   fi
 else
   echo "WARNING: verification/stress skipped (nvcc missing, --force given); install CUDA toolkit and run verify/stress before trusting or persisting this setting." >&2
@@ -799,7 +799,7 @@ cat <<'EOF'
 Useful commands:
   sudo bee-undervolt status
   sudo bee-undervolt verify
-  sudo bee-undervolt stress --hard --seconds 300
+  sudo bee-undervolt stress --hard --seconds 600
   sudo bee-undervolt persist          # enable boot persistence after a good try
   sudo bee-undervolt emergency-clear
   sudo bee-undervolt uninstall --yes

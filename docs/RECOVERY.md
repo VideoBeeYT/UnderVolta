@@ -85,7 +85,7 @@ latch: revert to stock and investigate hardware/cooling/power.
 - **Back off (recommended for a failing card):** use a lower offset or stock
   for that card; e.g. try mode at uniform `+100` with its own dump:
   `sudo ./install.sh --gpuN-dump /etc/v100/gpuN_vbios_backup.rom` (or
-  `sudo bee-undervolt calibrate`), then `verify` and `stress --hard --seconds 300`.
+  `sudo bee-undervolt calibrate`), then `verify` and `stress --hard --seconds 600`.
   Offsets are per card; do not copy one card's offset to another.
 - **Full uninstall/revert to stock:**
 
@@ -163,7 +163,7 @@ Expected:
 - `verify`: no `MISMATCH`; hashes compare to stock reference (if stock hashes
   were saved). If no reference exists it warns - not a pass.
 - `stress --hard --seconds 60`: `STRESS OK (no ECC/Xid/temp/memory errors)` and
-  post-stress verify passes. Run a longer soak (`--seconds 300`) before
+  post-stress verify passes. Run a longer soak (`--seconds 600`) before
   persisting any offset. Do not stress a known-failing offset.
 - After any GPU was missing/faulted, re-check `dmesg`/`journalctl -k -b` for
   new `NVRM: Xid` lines.
@@ -203,7 +203,7 @@ Expected:
   while GPUs are hot. Boards without a supported controller skip fan control
   cleanly (`FAN_PATH=skip` or manual path); keep chassis cooling working.
 - UnderVolta undervolting is optional and card-specific. New/unknown cards
-  start at the uniform +100 floor; verify, run a 300 s hard soak/calibration,
+  start at the uniform +100 floor; verify, run a 600 s hard soak/calibration,
   and back off on any anomaly. Our rig offsets (GPU0 +200 / GPU1 +200) are for
   our two cards only.
 
