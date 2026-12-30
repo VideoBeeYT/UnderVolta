@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="122" height="32" viewBox="0 0 122 32" role="img" aria-label="LICENSE: MIT">
+  <rect x="0.5" y="0.5" width="121" height="31" rx="15.5" fill="#08131D" stroke="#39D9F2" stroke-opacity="0.55"/>
+  <path d="M19 6l6 3.5v7L19 20l-6-3.5v-7z" fill="none" stroke="#5CEBFF" stroke-width="1.6"/>
+  <path d="M19.5 9l-3.2 5.2h2.4l-1 4.3 4-5.7h-2.5z" fill="#5CEBFF"/>
+  <text x="31" y="20.5" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="10.5" font-weight="700" letter-spacing="1.1" fill="#7FB1C4">LICENSE</text>
+  <text x="110" y="20.5" text-anchor="end" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" font-weight="800" fill="#B8F4FF">MIT</text>
+</svg>
