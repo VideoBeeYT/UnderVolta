@@ -6,7 +6,7 @@
 
 **Support this project:** Please click **Star** and **Watch** on this repository so it ranks higher on GitHub and gets recommended to more people. That's the least you can do to support my work!
 
-**Using an AI coding agent?** Hand it [AGENTS.md](AGENTS.md) - a step-by-step setup, validation and recovery playbook written for AI assistants.
+**Easiest way to install: let an AI agent do it.** Hand [AGENTS.md](AGENTS.md) to **Codex**, **Claude Code**, or **OpenCode (DeepSeek)** and tell it to follow the playbook to install, validate, stress-test and (optionally) persist UnderVolta. It handles pre-flight checks, vBIOS payload creation, fan setup, soak/verify and recovery — far easier than doing it manually, and it refuses unsafe steps.
 
 ![UnderVolta](assets/undervolta.png)
 

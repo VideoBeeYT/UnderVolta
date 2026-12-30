@@ -2,7 +2,10 @@
 
 This file is for an AI coding agent helping a user try, validate and (only
 after clean tests) persist UnderVolta on a Linux server with NVIDIA Tesla V100
-GPUs. Work carefully and do not skip the safety gates.
+GPUs. Work carefully and do not skip the safety gates. This playbook is the
+recommended install path for users running **Codex**, **Claude Code**, or
+**OpenCode (DeepSeek)** — follow it end-to-end; manual commands are only a
+fallback.
 
 ## Agent behavior (applies while helping the user)
 
