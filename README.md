@@ -9,11 +9,11 @@
 <a href="https://github.com/VideoBeeYT/UnderVolta/stargazers"><img src="https://img.shields.io/github/stars/VideoBeeYT/UnderVolta?style=for-the-badge&logo=github&color=1FB6D8&labelColor=0B1622" alt="GitHub stars"></a>
 </div>
 
-> ? **UnderVolta** is a RAM-only VFE undervolt and safety guard for NVIDIA Tesla V100 / V100S (`sm_70`): lower power and heat at stock clocks, **never flashes vBIOS**, no shipped firmware, reboot-safe. Part of the [BeeFast](https://github.com/VideoBeeYT/BeeFast) ecosystem.
+> ⚡ **UnderVolta** is a RAM-only VFE undervolt and safety guard for NVIDIA Tesla V100 / V100S (`sm_70`): lower power and heat at stock clocks, **never flashes vBIOS**, no shipped firmware, reboot-safe. Part of the [BeeFast](https://github.com/VideoBeeYT/BeeFast) ecosystem.
 
-> ? **Support this project:** click **Star** and **Watch** on [VideoBeeYT/UnderVolta](https://github.com/VideoBeeYT/UnderVolta) so it ranks higher on GitHub and gets recommended to more people. That's the least you can do to support my work!
+> ⭐ **Support this project:** click **Star** and **Watch** on [VideoBeeYT/UnderVolta](https://github.com/VideoBeeYT/UnderVolta) so it ranks higher on GitHub and gets recommended to more people. That's the least you can do to support my work!
 
-> ?? **Easiest way to install: let an AI agent do it.** Hand [AGENTS.md](AGENTS.md) to **Codex**, **Claude Code**, or **OpenCode (DeepSeek)** and tell it to follow the playbook to install, validate, stress-test and (optionally) persist UnderVolta. It handles pre-flight checks, vBIOS payload creation, fan setup, soak/verify and recovery ? far easier than doing it manually, and it refuses unsafe steps.
+> 💡 **Easiest way to install: let an AI agent do it.** Hand [AGENTS.md](AGENTS.md) to **Codex**, **Claude Code**, or **OpenCode (DeepSeek)** and tell it to follow the playbook to install, validate, stress-test and (optionally) persist UnderVolta. It handles pre-flight checks, vBIOS payload creation, fan setup, soak/verify and recovery — far easier than doing it manually, and it refuses unsafe steps.
 
 <div align="center">
 <img src="assets/undervolta.png" alt="UnderVolta hero infographic" width="92%">
