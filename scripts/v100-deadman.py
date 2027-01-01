@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Independent deadman for the V100 guard.
 
-If the guard's armed heartbeat is stale for >60 s, call the guard's emergency
+If the guard's armed heartbeat is stale for >70 s, call the guard's emergency
 path.  It will NOT fire when the guard service is deliberately stopped: the
 service state is checked first, so manual maintenance/benchmarking (or an
 operator stopping v100-dual-health) never latches 100 W caps by accident.
@@ -34,9 +34,9 @@ def _env_float(name, default):
 
 
 try:
-    MAX_AGE = _env_float("V100_DEADMAN_MAX_AGE", 60)
+    MAX_AGE = _env_float("V100_DEADMAN_MAX_AGE", 70)
 except Exception:
-    MAX_AGE = 60.0
+    MAX_AGE = 70.0
 TRIGGER_TIMEOUT = _env_float("V100_DEADMAN_TRIGGER_TIMEOUT", 35)
 
 

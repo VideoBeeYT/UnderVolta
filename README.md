@@ -1,6 +1,7 @@
 <div align="center">
 <a href="https://github.com/VideoBeeYT/UnderVolta"><img src="assets/undervolta-banner.svg" alt="UnderVolta - RAM-only VFE undervolt + guard for Tesla V100 / V100S (sm_70)" width="100%"></a>
 <br><br>
+<a href="https://github.com/VideoBeeYT/UnderVolta/releases/tag/v0.4.0"><img src="assets/badges/version.svg" alt="Version v0.4.0"></a>
 <img src="assets/badges/platform.svg" alt="Platform: V100 / V100S (sm_70)">
 <img src="assets/badges/mode.svg" alt="Mode: RAM-only VFE, no flash">
 <img src="assets/badges/guard.svg" alt="Guard: 100 ms ECC + deadman">
